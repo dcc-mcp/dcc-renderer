@@ -134,6 +134,68 @@ pub enum MicrofacetSampling {
     Ndf,
     Vndf,
 }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Pass {
+    Beauty,
+    BeautyRgba,
+    Alpha,
+    Coverage,
+    RectangleRadiance,
+    EnvironmentRadiance,
+    Albedo,
+    NormalWorld,
+    DepthCameraZ,
+    ObjectId,
+}
+impl Pass {
+    pub const ALL: [Pass; 10] = [
+        Self::Beauty,
+        Self::BeautyRgba,
+        Self::Alpha,
+        Self::Coverage,
+        Self::RectangleRadiance,
+        Self::EnvironmentRadiance,
+        Self::Albedo,
+        Self::NormalWorld,
+        Self::DepthCameraZ,
+        Self::ObjectId,
+    ];
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Beauty => "beauty",
+            Self::BeautyRgba => "beauty_rgba",
+            Self::Alpha => "alpha",
+            Self::Coverage => "coverage",
+            Self::RectangleRadiance => "rectangle_radiance",
+            Self::EnvironmentRadiance => "environment_radiance",
+            Self::Albedo => "albedo",
+            Self::NormalWorld => "normal_world",
+            Self::DepthCameraZ => "depth_camera_z",
+            Self::ObjectId => "object_id",
+        }
+    }
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "beauty" => Ok(Self::Beauty),
+            "beauty_rgba" => Ok(Self::BeautyRgba),
+            "alpha" => Ok(Self::Alpha),
+            "coverage" => Ok(Self::Coverage),
+            "rectangle_radiance" => Ok(Self::RectangleRadiance),
+            "environment_radiance" => Ok(Self::EnvironmentRadiance),
+            "albedo" => Ok(Self::Albedo),
+            "normal_world" => Ok(Self::NormalWorld),
+            "depth_camera_z" => Ok(Self::DepthCameraZ),
+            "object_id" => Ok(Self::ObjectId),
+            "direct_diffuse" | "indirect_diffuse" | "direct_specular" | "indirect_specular"
+            | "emission" | "cryptomatte" | "motion_vectors" | "deep" | "transmission"
+            | "subsurface" | "volume" | "shadow_catcher" | "light_groups" => Err(format!(
+                "unsupported pass '{name}': not implemented by the current native renderer"
+            )),
+            _ => Err(format!("unknown pass '{name}'")),
+        }
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
@@ -160,9 +222,30 @@ pub struct Job {
     /// Suppress primary camera misses only; reflection/environment paths are unchanged.
     #[serde(default)]
     pub transparent_background: bool,
+    /// Optional subset of native passes to write; omitted writes all supported passes.
+    #[serde(default)]
+    pub passes: Option<Vec<String>>,
 }
 impl Job {
-    fn validate(&self) -> Result<(), String> {
+    fn resolve_passes(&self) -> Result<Vec<Pass>, String> {
+        let Some(names) = &self.passes else {
+            return Ok(Pass::ALL.to_vec());
+        };
+        if names.is_empty() {
+            return Err("passes must not be empty when specified".into());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(names.len());
+        let mut resolved = Vec::with_capacity(names.len());
+        for name in names {
+            let pass = Pass::parse(name)?;
+            if !seen.insert(pass) {
+                return Err(format!("duplicate pass '{name}'"));
+            }
+            resolved.push(pass);
+        }
+        Ok(resolved)
+    }
+    fn validate(&self) -> Result<Vec<Pass>, String> {
         let c = &self.camera;
         if self.schema_version != 3
             || !(1..=12).contains(&self.max_bounces)
@@ -243,7 +326,7 @@ impl Job {
                 return Err("invalid light".into());
             }
         }
-        Ok(())
+        self.resolve_passes()
     }
 }
 fn valid_quad(c: V, u: V, v: V) -> bool {
@@ -258,7 +341,7 @@ struct Ray {
     origin: V,
     dir: V,
 }
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pixel {
     /// Scene-linear beauty, associated with film alpha when transparency is enabled.
     pub beauty: V,
@@ -1223,11 +1306,14 @@ fn render(job: &Job) -> (Vec<Pixel>, Counters) {
 }
 
 /// A borrowed job whose external values have been checked once.
-pub struct PreparedJob<'a>(&'a Job);
+pub struct PreparedJob<'a> {
+    job: &'a Job,
+    passes: Vec<Pass>,
+}
 impl Job {
     pub fn prepare(&self) -> Result<PreparedJob<'_>, String> {
-        self.validate()?;
-        Ok(PreparedJob(self))
+        let passes = self.validate()?;
+        Ok(PreparedJob { job: self, passes })
     }
 }
 /// Scene-linear pixels and actual work counters.
@@ -1237,11 +1323,14 @@ pub struct RenderOutput {
     pub strata: Option<[u32; 2]>,
 }
 impl PreparedJob<'_> {
+    pub fn passes(&self) -> &[Pass] {
+        &self.passes
+    }
     pub fn render(&self) -> RenderOutput {
-        let (pixels, counters) = render(self.0);
-        let strata = (self.0.sampling == Sampling::Stratified).then(|| {
-            let w = grid_width(self.0.samples);
-            [w, self.0.samples / w]
+        let (pixels, counters) = render(self.job);
+        let strata = (self.job.sampling == Sampling::Stratified).then(|| {
+            let w = grid_width(self.job.samples);
+            [w, self.job.samples / w]
         });
         RenderOutput {
             pixels,
@@ -2117,5 +2206,117 @@ mod tests {
             radiance: V::splat(2.),
         }];
         assert!(j.validate().is_err());
+    }
+    #[test]
+    fn transparent_film_invariance_across_sampling_and_hdr_background() {
+        let mut base = fixture();
+        base.width = 24;
+        base.height = 16;
+        base.samples = 16;
+        base.environment = V::new(0.25, 0.35, 0.45);
+        let hdr_bg = V::new(12.5, 4.25, 31.75);
+        for sampling in [Sampling::Random, Sampling::Stratified, Sampling::Halton] {
+            let mut zero_bg = base.clone();
+            zero_bg.sampling = sampling;
+            zero_bg.transparent_background = true;
+            zero_bg.background = V::default();
+            let mut with_hdr = zero_bg.clone();
+            with_hdr.background = hdr_bg;
+            let mut opaque_hdr = with_hdr.clone();
+            opaque_hdr.transparent_background = false;
+            let (a, _) = render(&zero_bg);
+            let (b, _) = render(&with_hdr);
+            let (o, _) = render(&opaque_hdr);
+            assert!(a.iter().any(|p| p.alpha > 0. && p.alpha < 1.));
+            assert!(a.iter().any(|p| p.alpha == 0.));
+            for ((t0, t1), op) in a.iter().zip(b.iter()).zip(o.iter()) {
+                assert_eq!(t0, t1, "{sampling:?}: transparent film leaked background");
+                assert_eq!(t0.coverage, op.coverage);
+                assert_eq!(t0.alpha, t0.coverage);
+                assert_eq!(op.alpha, 1.);
+                assert_eq!(t0.rectangle_radiance, op.rectangle_radiance);
+                assert_eq!(t0.environment_radiance, op.environment_radiance);
+                if t0.alpha == 0. {
+                    assert_eq!(t0.beauty, V::default());
+                }
+                assert!(
+                    (op.beauty - t0.beauty - hdr_bg * (1. - t0.coverage)).len() < 1e-4,
+                    "{sampling:?}: opaque parity residual too large"
+                );
+            }
+        }
+    }
+    #[test]
+    fn transparent_film_parity_with_multi_light_power_selection() {
+        let mut j = fixture();
+        j.width = 24;
+        j.height = 16;
+        j.samples = 16;
+        j.sampling = Sampling::Halton;
+        j.light_selection = LightSelection::Power;
+        j.extra_lights = vec![Light {
+            id: 20,
+            center: V::new(2.0, 3.6, 0.6),
+            u: V::new(0.6, 0., 0.),
+            v: V::new(0., 0., 0.6),
+            radiance: V::new(8.0, 5.0, 2.5),
+        }];
+        j.environment = V::new(0.2, 0.3, 0.4);
+        j.background = V::new(0.11, 0.17, 0.23);
+        j.transparent_background = true;
+        let (t, _) = render(&j);
+        j.transparent_background = false;
+        let (o, _) = render(&j);
+        assert!(
+            t.iter()
+                .any(|p| p.beauty.0.iter().any(|&v| v > 1.0 && v.is_finite())),
+            "expected un-clamped HDR scene-linear radiance"
+        );
+        for (tp, op) in t.iter().zip(o.iter()) {
+            assert_eq!(tp.coverage, op.coverage);
+            assert_eq!(tp.rectangle_radiance, op.rectangle_radiance);
+            assert_eq!(tp.environment_radiance, op.environment_radiance);
+            assert!((tp.beauty - tp.rectangle_radiance - tp.environment_radiance).len() < 1e-5);
+            assert!((op.beauty - tp.beauty - j.background * (1. - tp.coverage)).len() < 1e-5);
+        }
+    }
+    #[test]
+    fn pass_selection_validation_and_rejection() {
+        let mut j = fixture();
+        j.passes = None;
+        assert_eq!(j.prepare().unwrap().passes(), &Pass::ALL);
+        j.passes = Some(vec!["beauty_rgba".into(), "coverage".into()]);
+        assert_eq!(
+            j.prepare().unwrap().passes(),
+            &[Pass::BeautyRgba, Pass::Coverage]
+        );
+        j.passes = Some(vec![]);
+        assert!(j.prepare().is_err());
+        j.passes = Some(vec!["beauty".into(), "beauty".into()]);
+        assert!(j.prepare().is_err());
+        for unsupported in [
+            "direct_diffuse",
+            "indirect_diffuse",
+            "direct_specular",
+            "indirect_specular",
+            "emission",
+            "cryptomatte",
+            "motion_vectors",
+            "deep",
+            "transmission",
+            "subsurface",
+            "volume",
+            "shadow_catcher",
+            "light_groups",
+        ] {
+            j.passes = Some(vec![unsupported.into()]);
+            let err = j.prepare().err().unwrap();
+            assert!(err.contains(unsupported), "{err}");
+            assert!(err.contains("unsupported"), "{err}");
+        }
+        j.passes = Some(vec!["not_a_pass".into()]);
+        let err = j.prepare().err().unwrap();
+        assert!(err.contains("not_a_pass"), "{err}");
+        assert!(err.contains("unknown"), "{err}");
     }
 }

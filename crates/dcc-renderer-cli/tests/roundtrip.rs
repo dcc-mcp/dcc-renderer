@@ -76,6 +76,8 @@ fn cli_roundtrip() {
     assert_eq!(receipt["light_selection"], "uniform");
     assert_eq!(receipt["light_count"], 1);
     assert_eq!(receipt["transparent_background"], false);
+    assert_eq!(receipt["requested_passes"], serde_json::Value::Null);
+    assert_eq!(receipt["passes"].as_array().unwrap().len(), 10);
     let mut transparent_job = job.clone();
     transparent_job.transparent_background = true;
     fs::write(&job_path, serde_json::to_vec(&transparent_job).unwrap()).unwrap();
@@ -186,6 +188,62 @@ fn cli_roundtrip() {
         .zip(&ml_expected.pixels)
     {
         assert_eq!(*actual, expected.beauty.0, "multi-light beauty");
+    }
+    // Selective native pass output writes only requested passes.
+    let mut selective_job = transparent_job.clone();
+    selective_job.passes = Some(vec!["beauty_rgba".into(), "coverage".into()]);
+    let selective_path = root.join("selective_job.json");
+    fs::write(&selective_path, serde_json::to_vec(&selective_job).unwrap()).unwrap();
+    let selective_out = root.join("selective_render");
+    let selective_status = Command::new(exe)
+        .arg(&selective_path)
+        .arg(&selective_out)
+        .output()
+        .unwrap();
+    assert!(
+        selective_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&selective_status.stderr)
+    );
+    assert!(selective_out.join("beauty_rgba.exr").exists());
+    assert!(selective_out.join("coverage.exr").exists());
+    assert!(!selective_out.join("beauty.exr").exists());
+    assert!(!selective_out.join("alpha.exr").exists());
+    assert!(!selective_out.join("beauty.rgb32le").exists());
+    assert!(!selective_out.join("beauty.png").exists());
+    let selective_receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(selective_out.join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(
+        selective_receipt["requested_passes"],
+        serde_json::json!(["beauty_rgba", "coverage"])
+    );
+    assert_eq!(
+        selective_receipt["passes"],
+        serde_json::json!(["beauty_rgba", "coverage"])
+    );
+    // Unsupported passes are rejected before creating the output directory.
+    for unsupported in ["cryptomatte", "direct_diffuse"] {
+        let mut unsupported_job = job.clone();
+        unsupported_job.passes = Some(vec![unsupported.into()]);
+        let unsupported_path = root.join(format!("unsupported_{unsupported}.json"));
+        fs::write(
+            &unsupported_path,
+            serde_json::to_vec(&unsupported_job).unwrap(),
+        )
+        .unwrap();
+        let unsupported_out = root.join(format!("unsupported_{unsupported}_out"));
+        let status = Command::new(exe)
+            .arg(&unsupported_path)
+            .arg(&unsupported_out)
+            .output()
+            .unwrap();
+        assert!(!status.status.success());
+        assert!(
+            String::from_utf8_lossy(&status.stderr).contains(unsupported),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        assert!(!unsupported_out.exists());
     }
     fs::remove_dir_all(root).unwrap();
 }
