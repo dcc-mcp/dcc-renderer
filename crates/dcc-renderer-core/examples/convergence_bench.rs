@@ -40,6 +40,7 @@ fn scene_diffuse(width: usize, height: usize, samples: u32, seed: u64) -> Job {
         environment: V::new(0.005, 0.007, 0.01),
         background: V::new(0.005, 0.007, 0.01),
         transparent_background: false,
+        passes: None,
         camera: Camera {
             position: V::new(0.0, 2.0, 5.8),
             target: V::new(0.0, 0.7, 0.0),
@@ -117,6 +118,7 @@ fn scene_grazing_conductor(width: usize, height: usize, samples: u32, seed: u64)
         environment: V::new(0.02, 0.025, 0.03),
         background: V::new(0.02, 0.025, 0.03),
         transparent_background: false,
+        passes: None,
         camera: Camera {
             position: V::new(-3.8, 0.55, 0.0),
             target: V::new(1.2, 0.05, 0.0),
@@ -217,6 +219,7 @@ fn scene_indirect(width: usize, height: usize, samples: u32, seed: u64) -> Job {
         environment: V::new(0.0, 0.0, 0.0),
         background: V::new(0.0, 0.0, 0.0),
         transparent_background: false,
+        passes: None,
         camera: Camera {
             position: V::new(0.0, 1.8, 6.8),
             target: V::new(0.0, 1.55, 0.0),
