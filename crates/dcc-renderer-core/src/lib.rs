@@ -119,6 +119,14 @@ pub enum Acceleration {
 pub enum Sampling {
     Random,
     Stratified,
+    Halton,
+}
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LightSelection {
+    #[default]
+    Uniform,
+    Power,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -144,6 +152,10 @@ pub struct Job {
     pub materials: Vec<Material>,
     pub objects: Vec<Object>,
     pub light: Light,
+    #[serde(default)]
+    pub extra_lights: Vec<Light>,
+    #[serde(default)]
+    pub light_selection: LightSelection,
     pub background: V,
     /// Suppress primary camera misses only; reflection/environment paths are unchanged.
     #[serde(default)]
@@ -220,15 +232,16 @@ impl Job {
                 }
             }
         }
-        let l = &self.light;
-        if l.id == 0
-            || l.id > 16_777_215
-            || !ids.insert(l.id)
-            || !valid_quad(l.center, l.u, l.v)
-            || !l.radiance.finite()
-            || l.radiance.0.iter().any(|x| *x < 0.)
-        {
-            return Err("invalid light".into());
+        for l in std::iter::once(&self.light).chain(&self.extra_lights) {
+            if l.id == 0
+                || l.id > 16_777_215
+                || !ids.insert(l.id)
+                || !valid_quad(l.center, l.u, l.v)
+                || !l.radiance.finite()
+                || l.radiance.0.iter().any(|x| *x < 0.)
+            {
+                return Err("invalid light".into());
+            }
         }
         Ok(())
     }
@@ -515,9 +528,106 @@ fn test_object(
         ))
     }
 }
+struct LightEntry<'a> {
+    light: &'a Light,
+    normal: V,
+    pmf: f32,
+    cdf: f32,
+}
+struct LightTable<'a> {
+    entries: Vec<LightEntry<'a>>,
+}
+impl<'a> LightTable<'a> {
+    fn new(job: &'a Job) -> Self {
+        let raw: Vec<&'a Light> = std::iter::once(&job.light)
+            .chain(&job.extra_lights)
+            .collect();
+        let n = raw.len();
+        let powers: Vec<f32> = raw
+            .iter()
+            .map(|l| {
+                let area = 4. * l.u.cross(l.v).len();
+                let lum =
+                    0.2126 * l.radiance.0[0] + 0.7152 * l.radiance.0[1] + 0.0722 * l.radiance.0[2];
+                (lum.max(0.) * PI * area).max(0.)
+            })
+            .collect();
+        let total_power: f32 = powers.iter().sum();
+        let use_power = job.light_selection == LightSelection::Power && total_power > 0.;
+        let mut accum = 0f32;
+        let mut last_positive = 0usize;
+        let mut entries = Vec::with_capacity(n);
+        for (i, &light) in raw.iter().enumerate() {
+            let pmf = if use_power {
+                powers[i] / total_power
+            } else {
+                1. / n as f32
+            };
+            accum += pmf;
+            if pmf > 0. {
+                last_positive = i;
+            }
+            entries.push(LightEntry {
+                light,
+                normal: light.u.cross(light.v).unit(),
+                pmf,
+                cdf: accum,
+            });
+        }
+        entries[last_positive].cdf = 1.;
+        Self { entries }
+    }
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn select(&self, u: f32) -> (usize, &LightEntry<'a>) {
+        if self.entries.len() == 1 {
+            return (0, &self.entries[0]);
+        }
+        let mut last_pos = 0usize;
+        for (i, entry) in self.entries.iter().enumerate() {
+            if entry.pmf > 0. {
+                last_pos = i;
+                if u < entry.cdf {
+                    return (i, entry);
+                }
+            }
+        }
+        (last_pos, &self.entries[last_pos])
+    }
+    fn closest_hit(&self, r: Ray, max: f32) -> Option<(usize, f32, V)> {
+        let mut best: Option<(usize, f32, V)> = None;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let limit = best.map_or(max, |(_, d, _)| d);
+            if let Some((t, n)) = quad(r, entry.light.center, entry.light.u, entry.light.v)
+                && t < limit
+            {
+                best = Some((i, t, n));
+            }
+        }
+        best
+    }
+    fn occluded_except(&self, r: Ray, max: f32, exclude: usize) -> bool {
+        if self.entries.len() <= 1 {
+            return false;
+        }
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i == exclude {
+                continue;
+            }
+            if let Some((t, _)) = quad(r, entry.light.center, entry.light.u, entry.light.v)
+                && t < max
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
 struct Scene<'a> {
     job: &'a Job,
     bvh: Option<Node>,
+    lights: LightTable<'a>,
 }
 impl<'a> Scene<'a> {
     fn new(job: &'a Job) -> Self {
@@ -531,7 +641,11 @@ impl<'a> Scene<'a> {
         } else {
             None
         };
-        Self { job, bvh }
+        Self {
+            job,
+            bvh,
+            lights: LightTable::new(job),
+        }
     }
     fn hit(&self, r: Ray, max: f32, s: &mut Counters) -> Option<Hit> {
         let mut best = None;
@@ -720,20 +834,53 @@ fn light_pdf(l: &Light, p: V, lp: V) -> f32 {
     }
 }
 // Independent randomized 2-D jittered cells for camera, NEE, and BSDF directions;
-// independent 1-D strata for BSDF mixture choice. Each requested finite sample budget
-// is stratified, including non-powers of two; this is not claimed to be Owen or progressive Sobol.
+// independent 1-D strata for light selection (multi-light) and BSDF mixture choice.
+// Each requested finite sample budget is stratified, including non-powers of two.
 struct Stratified {
     pixel_key: u64,
     index: u32,
     count: u32,
     nx: u32,
+    multi_light: bool,
     dim: u32,
     last_group: u32,
     cell: u32,
 }
+// Deterministic, seeded, dimension-aware Halton sequence using distinct prime bases per
+// path dimension, digit-shift scrambling (XOR bit-reversal in base 2), and per-pixel
+// Cranley-Patterson rotation for unbiased repeated-seed variance estimation.
+const PRIMES: [u32; 42] = [
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+    101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181,
+];
+struct Halton {
+    pixel_key: u64,
+    index: u32,
+    dim: u32,
+}
 enum Rng {
     Random(u64),
     Stratified(Stratified),
+    Halton(Halton),
+}
+fn radical_inverse_scrambled(mut index: u32, base: u32, key: u64) -> f64 {
+    if base == 2 {
+        let scrambled = (index ^ (key as u32)).reverse_bits();
+        return (scrambled as f64) * (1.0 / 4294967296.0);
+    }
+    let inv_base = 1.0 / base as f64;
+    let mut f = inv_base;
+    let mut r = 0.0f64;
+    let mut digit_pos = 0u64;
+    while index > 0 {
+        let d = index % base;
+        let shift = (hash(key ^ digit_pos.wrapping_mul(0x9e3779b97f4a7c15)) % base as u64) as u32;
+        r += ((d + shift) % base) as f64 * f;
+        index /= base;
+        f *= inv_base;
+        digit_pos += 1;
+    }
+    r
 }
 fn hash(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -772,15 +919,30 @@ impl Rng {
     fn new(seed: u64, index: u64) -> Self {
         Self::Random(hash(seed ^ hash(index.wrapping_add(0x9e3779b97f4a7c15))))
     }
-    fn stratified(seed: u64, pixel: u64, sample: u32, count: u32, nx: u32) -> Self {
+    fn stratified(
+        seed: u64,
+        pixel: u64,
+        sample: u32,
+        count: u32,
+        nx: u32,
+        multi_light: bool,
+    ) -> Self {
         Self::Stratified(Stratified {
             pixel_key: hash(seed ^ hash(pixel)),
             index: sample,
             count,
             nx,
+            multi_light,
             dim: 0,
             last_group: u32::MAX,
             cell: 0,
+        })
+    }
+    fn halton(seed: u64, pixel: u64, sample: u32) -> Self {
+        Self::Halton(Halton {
+            pixel_key: hash(seed ^ hash(pixel.wrapping_add(0x517cc1b727220a95))),
+            index: sample,
+            dim: 0,
         })
     }
     fn uniform(&mut self) -> f32 {
@@ -794,6 +956,15 @@ impl Rng {
                 s.dim += 1;
                 let (group, coordinate, group_width) = if dim < 2 {
                     (0, dim, s.nx)
+                } else if s.multi_light {
+                    let bounce = (dim - 2) / 6;
+                    let d = (dim - 2) % 6;
+                    match d {
+                        0 => (1 + bounce * 4, 0, s.count),
+                        1 | 2 => (2 + bounce * 4, d - 1, s.nx),
+                        3 => (3 + bounce * 4, 0, s.count),
+                        _ => (4 + bounce * 4, d - 4, s.nx),
+                    }
                 } else {
                     let bounce = (dim - 2) / 5;
                     let d = (dim - 2) % 5;
@@ -818,6 +989,20 @@ impl Rng {
                 ));
                 (((stratum as f64 + jitter as f64) / size as f64) as f32)
                     .min(f32::from_bits(0x3f7fffff))
+            }
+            Self::Halton(q) => {
+                let dim = q.dim as usize;
+                q.dim += 1;
+                let dim_key = hash(q.pixel_key ^ hash((dim as u64).wrapping_add(1)));
+                let raw = if let Some(&base) = PRIMES.get(dim) {
+                    radical_inverse_scrambled(q.index, base, dim_key)
+                } else {
+                    // Weyl fallback beyond the 42-prime table (covers >12 bounces).
+                    (q.index as f64 * 0.6180339887498949).fract()
+                };
+                let cp = unit24(hash(dim_key ^ 0x517cc1b727220a95)) as f64;
+                let val = (raw + cp).fract() as f32;
+                val.min(f32::from_bits(0x3f7fffff))
             }
         }
     }
@@ -856,8 +1041,7 @@ struct PathSample {
 }
 fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> PathSample {
     let job = scene.job;
-    let l = &job.light;
-    let ln = l.u.cross(l.v).unit();
+    let multi_light = scene.lights.len() > 1;
     let mut sample = PathSample::default();
     let mut throughput = V::splat(1.);
     let mut previous: Option<(V, f32)> = None;
@@ -868,19 +1052,20 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> Path
             stats.secondary_rays += 1
         }
         let h = scene.hit(r, f32::INFINITY, stats);
-        if let Some((t, _)) = quad(r, l.center, l.u, l.v)
-            && t < h.map_or(f32::INFINITY, |h| h.dist)
-        {
-            // Emitter is opaque on both sides; emits from the oriented front only.
+        let max_t = h.map_or(f32::INFINITY, |h| h.dist);
+        if let Some((li, t, _)) = scene.lights.closest_hit(r, max_t) {
+            let entry = &scene.lights.entries[li];
+            // Emitters are opaque on both sides; emit from the oriented front only.
             if depth == 0 {
                 sample.covered = true;
             }
-            if ln.dot(-r.dir) > 0. {
+            if entry.normal.dot(-r.dir) > 0. {
                 stats.emitter_hits += 1;
                 let weight = previous.map_or(1., |(p, pdf)| {
-                    power(pdf, light_pdf(l, p, r.origin + r.dir * t))
+                    let pdf_l = entry.pmf * light_pdf(entry.light, p, r.origin + r.dir * t);
+                    power(pdf, pdf_l)
                 });
-                let contribution = throughput * l.radiance * weight;
+                let contribution = throughput * entry.light.radiance * weight;
                 sample.beauty = sample.beauty + contribution;
                 sample.rectangle_radiance = sample.rectangle_radiance + contribution;
             }
@@ -910,19 +1095,27 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> Path
         let p = r.origin + r.dir * h.dist;
         let wo = -r.dir;
         let m = &job.materials[h.material];
+        let (light_idx, entry) = if multi_light {
+            scene.lights.select(rng.uniform())
+        } else {
+            (0, &scene.lights.entries[0])
+        };
+        let l = entry.light;
         let lp = l.center + l.u * (2. * rng.uniform() - 1.) + l.v * (2. * rng.uniform() - 1.);
         let delta = lp - p;
         let dist = delta.len();
         let wi = delta / dist;
         let nl = h.n.dot(wi).max(0.);
-        let pdf_l = light_pdf(l, p, lp);
+        let pdf_l = entry.pmf * light_pdf(l, p, lp);
         if nl > 0. && pdf_l > 0. {
             stats.shadow_rays += 1;
             let shadow = Ray {
                 origin: p + h.n * 1e-4,
                 dir: wi,
             };
-            if scene.hit(shadow, dist - 2e-4, stats).is_some() {
+            if scene.hit(shadow, dist - 2e-4, stats).is_some()
+                || scene.lights.occluded_except(shadow, dist - 2e-4, light_idx)
+            {
                 stats.blocked_shadow_rays += 1
             } else {
                 let pdf_b = bsdf_pdf(m, h.n, wo, wi, job.microfacet_sampling);
@@ -950,6 +1143,7 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> Path
 fn render(job: &Job) -> (Vec<Pixel>, Counters) {
     let basis = Basis::camera(job);
     let scene = Scene::new(job);
+    let multi_light = scene.lights.len() > 1;
     let nx = grid_width(job.samples);
     let width = job.width;
     let mut pix = vec![Pixel::default(); width * job.height];
@@ -973,9 +1167,15 @@ fn render(job: &Job) -> (Vec<Pixel>, Counters) {
                             Sampling::Random => {
                                 Rng::new(job.seed, (i as u64) * 4096 + sample as u64)
                             }
-                            Sampling::Stratified => {
-                                Rng::stratified(job.seed, i as u64, sample, job.samples, nx)
-                            }
+                            Sampling::Stratified => Rng::stratified(
+                                job.seed,
+                                i as u64,
+                                sample,
+                                job.samples,
+                                nx,
+                                multi_light,
+                            ),
+                            Sampling::Halton => Rng::halton(job.seed, i as u64, sample),
                         };
                         let r = basis.ray(job, x + rng.uniform(), y + rng.uniform());
                         let value = shade(scene, r, &mut rng, &mut stats);
@@ -995,11 +1195,9 @@ fn render(job: &Job) -> (Vec<Pixel>, Counters) {
                     };
                     let r = basis.ray(job, x + 0.5, y + 0.5);
                     let h = scene.hit(r, f32::INFINITY, &mut Counters::default());
-                    let l = &job.light;
-                    if let Some((t, n)) = quad(r, l.center, l.u, l.v)
-                        .filter(|(t, _)| *t < h.map_or(f32::INFINITY, |h| h.dist))
-                    {
-                        px.id = l.id;
+                    let max_t = h.map_or(f32::INFINITY, |h| h.dist);
+                    if let Some((li, t, n)) = scene.lights.closest_hit(r, max_t) {
+                        px.id = scene.lights.entries[li].light.id;
                         px.normal = n;
                         px.depth = t * r.dir.dot(basis.forward);
                     } else if let Some(h) = h {
@@ -1494,7 +1692,7 @@ mod tests {
                 let mut lobe = std::collections::HashSet::new();
                 let mut bsdf = std::collections::HashSet::new();
                 for i in 0..count {
-                    let mut r = Rng::stratified(seed, 314, i, count, nx);
+                    let mut r = Rng::stratified(seed, 314, i, count, nx, false);
                     let s = [
                         r.uniform(),
                         r.uniform(),
@@ -1525,7 +1723,7 @@ mod tests {
         let runs = 64;
         for seed in 0..runs {
             for sample in 0..n {
-                let mut r = Rng::stratified(seed, 17, sample, n, grid_width(n));
+                let mut r = Rng::stratified(seed, 17, sample, n, grid_width(n), false);
                 let x = r.uniform() as f64;
                 let y = r.uniform() as f64;
                 let z = r.uniform() as f64;
@@ -1677,5 +1875,197 @@ mod tests {
             );
             assert!((got.0[0] as f64 - ref_sum).abs() / (ref_sum.max(1e-6)) < 0.022);
         }
+    }
+    #[test]
+    fn halton_is_deterministic_progressive_and_unit_interval() {
+        for seed in [1u64, 42, 9999] {
+            let mut prefix = Vec::new();
+            for sample in 0..128u32 {
+                let mut r = Rng::halton(seed, 77, sample);
+                let vals: Vec<f32> = (0..16).map(|_| r.uniform()).collect();
+                assert!(vals.iter().all(|v| *v >= 0. && *v < 1.));
+                prefix.push(vals);
+            }
+            // Same seed/pixel/sample must repeat identically regardless of total spp budget.
+            for (sample, expected) in prefix.iter().enumerate() {
+                let mut r = Rng::halton(seed, 77, sample as u32);
+                let actual: Vec<f32> = (0..16).map(|_| r.uniform()).collect();
+                assert_eq!(&actual, expected);
+            }
+        }
+    }
+    #[test]
+    fn halton_integrates_polynomial_moments_unbiased() {
+        let n = 128u32;
+        let runs = 64u64;
+        let mut totals = [0f64; 3];
+        for seed in 0..runs {
+            for sample in 0..n {
+                let mut r = Rng::halton(seed, 17, sample);
+                let x = r.uniform() as f64;
+                let y = r.uniform() as f64;
+                let z = r.uniform() as f64;
+                totals[0] += x;
+                totals[1] += x * y;
+                totals[2] += x * y * z;
+            }
+        }
+        let denom = (n as f64) * (runs as f64);
+        assert!((totals[0] / denom - 0.5).abs() < 0.005);
+        assert!((totals[1] / denom - 0.25).abs() < 0.005);
+        assert!((totals[2] / denom - 0.125).abs() < 0.005);
+    }
+    #[test]
+    fn halton_deterministic_across_thread_count() {
+        let mut j = fixture();
+        j.width = 16;
+        j.height = 10;
+        j.samples = 6;
+        j.sampling = Sampling::Halton;
+        j.threads = 1;
+        let (a, _) = render(&j);
+        j.threads = 4;
+        let (b, _) = render(&j);
+        assert!(
+            a.iter()
+                .zip(b.iter())
+                .all(|(a, b)| a.beauty == b.beauty && a.id == b.id)
+        );
+    }
+    #[test]
+    fn multi_light_power_and_uniform_match_quadrature() {
+        let mut j = controlled();
+        // Bright small key light + three dim large fill lights.
+        j.light = Light {
+            id: 9,
+            center: V::new(-0.8, 2.2, 0.),
+            u: V::new(0.25, 0., 0.),
+            v: V::new(0., 0., 0.25),
+            radiance: V::new(40., 36., 30.),
+        };
+        j.extra_lights = vec![
+            Light {
+                id: 10,
+                center: V::new(1.5, 2.5, 0.5),
+                u: V::new(0.8, 0., 0.),
+                v: V::new(0., 0., 0.8),
+                radiance: V::new(0.2, 0.2, 0.25),
+            },
+            Light {
+                id: 11,
+                center: V::new(0., 2.8, -1.6),
+                u: V::new(0.7, 0., 0.),
+                v: V::new(0., 0., 0.7),
+                radiance: V::new(0.15, 0.18, 0.15),
+            },
+        ];
+        j.validate().unwrap();
+        let n = V::new(0., 1., 0.);
+        let r = Ray {
+            origin: V::new(0., 0.5, 0.),
+            dir: -n,
+        };
+        let mut ref_r = 0f64;
+        let ns = 128;
+        for l in std::iter::once(&j.light).chain(&j.extra_lights) {
+            let mut sum = 0f64;
+            let area = 4. * l.u.cross(l.v).len() as f64;
+            let ln = l.u.cross(l.v).unit();
+            for y in 0..ns {
+                for x in 0..ns {
+                    let lp = l.center
+                        + l.u * (2. * (x as f32 + 0.5) / ns as f32 - 1.)
+                        + l.v * (2. * (y as f32 + 0.5) / ns as f32 - 1.);
+                    let d2 = lp.dot(lp);
+                    let wi = lp / d2.sqrt();
+                    let cos_l = ln.dot(-wi).max(0.);
+                    let cos_s = wi.0[1].max(0.);
+                    sum += (bsdf(&j.materials[0], n, n, wi).0[0] * l.radiance.0[0] * cos_s * cos_l
+                        / d2) as f64;
+                }
+            }
+            ref_r += sum * area / (ns * ns) as f64;
+        }
+        let mut variances = Vec::new();
+        for sel in [LightSelection::Uniform, LightSelection::Power] {
+            j.light_selection = sel;
+            let scene = Scene::new(&j);
+            let samples = 60_000u32;
+            let mut sum = 0f64;
+            let mut sq = 0f64;
+            for s in 0..samples {
+                let v = shade(
+                    &scene,
+                    r,
+                    &mut Rng::new(777, s as u64),
+                    &mut Counters::default(),
+                )
+                .0[0] as f64;
+                sum += v;
+                sq += v * v;
+            }
+            let mean = sum / samples as f64;
+            let var = sq / samples as f64 - mean * mean;
+            assert!(
+                (mean - ref_r).abs() / ref_r < 0.03,
+                "{sel:?}: mean={mean} ref={ref_r}"
+            );
+            variances.push(var);
+        }
+        assert!(variances[1] < variances[0] * 0.5);
+    }
+    #[test]
+    fn multi_light_zero_power_emitter_excluded_cleanly() {
+        let mut j = controlled();
+        j.extra_lights = vec![Light {
+            id: 10,
+            center: V::new(2., 2., 0.),
+            u: V::new(0.5, 0., 0.),
+            v: V::new(0., 0., 0.5),
+            radiance: V::default(),
+        }];
+        j.light_selection = LightSelection::Power;
+        j.validate().unwrap();
+        let scene = Scene::new(&j);
+        assert_eq!(scene.lights.entries[0].pmf, 1.);
+        assert_eq!(scene.lights.entries[1].pmf, 0.);
+        for i in 0..100 {
+            let (idx, _) = scene.lights.select(i as f32 / 100.);
+            assert_eq!(idx, 0);
+        }
+    }
+    #[test]
+    fn multi_light_backface_opacity_and_aov_ids() {
+        let mut j = controlled();
+        j.objects.clear();
+        j.width = 2;
+        j.height = 1;
+        j.samples = 1;
+        j.extra_lights = vec![Light {
+            id: 12,
+            center: V::new(0., 1.5, 0.),
+            u: V::new(0.5, 0., 0.),
+            v: V::new(0., 0., 0.5),
+            radiance: V::splat(3.),
+        }];
+        j.camera.position = V::new(0., 0.5, 0.);
+        j.camera.target = V::new(0., 2., 0.);
+        j.camera.up = V::new(0., 0., 1.);
+        j.validate().unwrap();
+        let (p, _) = render(&j);
+        assert!(p.iter().all(|px| px.id == 12));
+        assert!(p.iter().all(|px| (px.depth - 1.).abs() < 1e-5));
+    }
+    #[test]
+    fn invalid_extra_light_id_rejected() {
+        let mut j = fixture();
+        j.extra_lights = vec![Light {
+            id: j.light.id,
+            center: V::new(1., 3., 0.),
+            u: V::new(0.5, 0., 0.),
+            v: V::new(0., 0., 0.5),
+            radiance: V::splat(2.),
+        }];
+        assert!(j.validate().is_err());
     }
 }
