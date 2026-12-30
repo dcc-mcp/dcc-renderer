@@ -145,6 +145,9 @@ pub struct Job {
     pub objects: Vec<Object>,
     pub light: Light,
     pub background: V,
+    /// Suppress primary camera misses only; reflection/environment paths are unchanged.
+    #[serde(default)]
+    pub transparent_background: bool,
 }
 impl Job {
     fn validate(&self) -> Result<(), String> {
@@ -242,9 +245,18 @@ struct Ray {
     origin: V,
     dir: V,
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Pixel {
+    /// Scene-linear beauty, associated with film alpha when transparency is enabled.
     pub beauty: V,
+    /// Fraction of actual primary samples hitting an opaque surface or emitter.
+    pub coverage: f32,
+    /// Film alpha: coverage for transparent film, one for opaque film.
+    pub alpha: f32,
+    /// All weighted rectangle-light contributions: NEE and MIS emitter hits.
+    pub rectangle_radiance: V,
+    /// Weighted secondary-ray environment escapes, excluding camera background.
+    pub environment_radiance: V,
     pub albedo: V,
     pub normal: V,
     pub depth: f32,
@@ -835,11 +847,18 @@ impl Counters {
         self.null_bsdf_events += b.null_bsdf_events;
     }
 }
-fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> V {
+#[derive(Default)]
+struct PathSample {
+    beauty: V,
+    rectangle_radiance: V,
+    environment_radiance: V,
+    covered: bool,
+}
+fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> PathSample {
     let job = scene.job;
     let l = &job.light;
     let ln = l.u.cross(l.v).unit();
-    let mut radiance = V::default();
+    let mut sample = PathSample::default();
     let mut throughput = V::splat(1.);
     let mut previous: Option<(V, f32)> = None;
     for depth in 0..=job.max_bounces {
@@ -853,25 +872,35 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> V {
             && t < h.map_or(f32::INFINITY, |h| h.dist)
         {
             // Emitter is opaque on both sides; emits from the oriented front only.
+            if depth == 0 {
+                sample.covered = true;
+            }
             if ln.dot(-r.dir) > 0. {
                 stats.emitter_hits += 1;
                 let weight = previous.map_or(1., |(p, pdf)| {
                     power(pdf, light_pdf(l, p, r.origin + r.dir * t))
                 });
-                radiance = radiance + throughput * l.radiance * weight
+                let contribution = throughput * l.radiance * weight;
+                sample.beauty = sample.beauty + contribution;
+                sample.rectangle_radiance = sample.rectangle_radiance + contribution;
             }
             break;
         }
         let Some(h) = h else {
-            radiance = radiance
-                + throughput
-                    * if depth == 0 {
-                        job.background
-                    } else {
-                        job.environment
-                    };
+            if depth == 0 {
+                if !job.transparent_background {
+                    sample.beauty = sample.beauty + throughput * job.background;
+                }
+            } else {
+                let contribution = throughput * job.environment;
+                sample.beauty = sample.beauty + contribution;
+                sample.environment_radiance = sample.environment_radiance + contribution;
+            }
             break;
         };
+        if depth == 0 {
+            sample.covered = true;
+        }
         if depth == job.max_bounces {
             break;
         }
@@ -897,11 +926,12 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> V {
                 stats.blocked_shadow_rays += 1
             } else {
                 let pdf_b = bsdf_pdf(m, h.n, wo, wi, job.microfacet_sampling);
-                radiance = radiance
-                    + throughput
-                        * bsdf(m, h.n, wo, wi)
-                        * l.radiance
-                        * (nl * power(pdf_l, pdf_b) / pdf_l)
+                let contribution = throughput
+                    * bsdf(m, h.n, wo, wi)
+                    * l.radiance
+                    * (nl * power(pdf_l, pdf_b) / pdf_l);
+                sample.beauty = sample.beauty + contribution;
+                sample.rectangle_radiance = sample.rectangle_radiance + contribution;
             }
         }
         let Some((wi, pdf)) = sample_bsdf(m, h.n, wo, rng, job.microfacet_sampling) else {
@@ -915,7 +945,7 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> V {
             dir: wi,
         };
     }
-    radiance
+    sample
 }
 fn render(job: &Job) -> (Vec<Pixel>, Counters) {
     let basis = Basis::camera(job);
@@ -935,6 +965,9 @@ fn render(job: &Job) -> (Vec<Pixel>, Counters) {
                     let i = segment * chunk + offset;
                     let (x, y) = ((i % width) as f32, (i / width) as f32);
                     let mut sum = V::default();
+                    let mut rectangle = V::default();
+                    let mut environment = V::default();
+                    let mut covered = 0u32;
                     for sample in 0..job.samples {
                         let mut rng = match job.sampling {
                             Sampling::Random => {
@@ -945,9 +978,21 @@ fn render(job: &Job) -> (Vec<Pixel>, Counters) {
                             }
                         };
                         let r = basis.ray(job, x + rng.uniform(), y + rng.uniform());
-                        sum = sum + shade(scene, r, &mut rng, &mut stats)
+                        let value = shade(scene, r, &mut rng, &mut stats);
+                        sum = sum + value.beauty;
+                        rectangle = rectangle + value.rectangle_radiance;
+                        environment = environment + value.environment_radiance;
+                        covered += u32::from(value.covered);
                     }
                     px.beauty = sum / job.samples as f32;
+                    px.rectangle_radiance = rectangle / job.samples as f32;
+                    px.environment_radiance = environment / job.samples as f32;
+                    px.coverage = covered as f32 / job.samples as f32;
+                    px.alpha = if job.transparent_background {
+                        px.coverage
+                    } else {
+                        1.
+                    };
                     let r = basis.ray(job, x + 0.5, y + 0.5);
                     let h = scene.hit(r, f32::INFINITY, &mut Counters::default());
                     let l = &job.light;
@@ -1065,11 +1110,7 @@ mod tests {
         let (a, _) = render(&j);
         j.threads = 3;
         let (b, _) = render(&j);
-        assert!(
-            a.iter()
-                .zip(b.iter())
-                .all(|(a, b)| a.beauty == b.beauty && a.id == b.id)
-        )
+        assert!(a.iter().zip(b.iter()).all(|(a, b)| a == b))
     }
     #[test]
     fn grazing_values_finite() {
@@ -1135,7 +1176,7 @@ mod tests {
         let mut stats = Counters::default();
         let mut sum = [0f64; 3];
         for i in 0..ns {
-            let l = shade(&scene, r, &mut Rng::new(125, i as u64), &mut stats);
+            let l = shade(&scene, r, &mut Rng::new(125, i as u64), &mut stats).beauty;
             for (accum, value) in sum.iter_mut().zip(l.0) {
                 *accum += value as f64;
             }
@@ -1196,17 +1237,24 @@ mod tests {
         };
         let mut c = Counters::default();
         assert_eq!(
-            shade(&scene, down, &mut Rng::new(1, 0), &mut c),
+            shade(&scene, down, &mut Rng::new(1, 0), &mut c).beauty,
             V::default()
         );
         assert_eq!(
-            shade(&scene, up, &mut Rng::new(1, 0), &mut c),
+            shade(&scene, up, &mut Rng::new(1, 0), &mut c).beauty,
             j.light.radiance
         );
         let (p, _) = render(&j);
         assert_eq!(p[0].id, 9);
         assert!((p[0].depth - 1.).abs() < 1e-6);
         assert_eq!(p[0].albedo, V::default());
+        j.transparent_background = true;
+        let back = shade(&Scene::new(&j), down, &mut Rng::new(1, 0), &mut c);
+        let front = shade(&Scene::new(&j), up, &mut Rng::new(1, 0), &mut c);
+        assert!(back.covered && front.covered);
+        assert_eq!(back.beauty, V::default());
+        assert_eq!(front.rectangle_radiance, j.light.radiance);
+        assert_eq!(front.environment_radiance, V::default());
     }
     #[test]
     fn blocked_direct_but_secondary_wall_transport() {
@@ -1307,6 +1355,81 @@ mod tests {
         );
         assert!(sa.primitive_tests < sb.primitive_tests / 4);
     }
+
+    #[test]
+    fn transparent_primary_coverage_and_associated_beauty() {
+        let mut j = controlled();
+        j.width = 1;
+        j.height = 1;
+        j.samples = 64;
+        j.camera.position = V::new(0., 0., 2.);
+        j.camera.target = V::default();
+        j.camera.up = V::new(0., 1., 0.);
+        j.camera.vertical_fov_deg = 60.;
+        j.objects[0].shape = Shape::Quad {
+            center: V::new(1., 0., 0.),
+            u: V::new(1., 0., 0.),
+            v: V::new(0., 2., 0.),
+        };
+        j.light.center = V::new(10., 10., 10.);
+        j.light.radiance = V::default();
+        j.environment = V::new(0.4, 0.5, 0.6);
+        j.background = V::new(0.13, 0.21, 0.37);
+        j.max_bounces = 2;
+        j.transparent_background = true;
+        let (transparent, stats) = render(&j);
+        let p = transparent[0];
+        assert_eq!(stats.primary_rays, 64);
+        // Even stratified grid; exact half pixel is covered by the opaque quad.
+        assert_eq!(p.coverage, 0.5);
+        assert_eq!(p.alpha, 0.5);
+        assert!(p.beauty.len() > 0.);
+        assert_eq!(p.rectangle_radiance, V::default());
+        assert_eq!(p.beauty, p.environment_radiance);
+        j.transparent_background = false;
+        let (opaque, opaque_stats) = render(&j);
+        assert_eq!(opaque_stats.primary_rays, stats.primary_rays);
+        assert_eq!(opaque[0].coverage, p.coverage);
+        assert_eq!(opaque[0].alpha, 1.);
+        assert_eq!(opaque[0].environment_radiance, p.environment_radiance);
+        assert!((opaque[0].beauty - p.beauty - j.background * 0.5).len() < 1e-6);
+        j.transparent_background = true;
+        j.objects.clear();
+        let (empty, _) = render(&j);
+        assert_eq!(empty[0].alpha, 0.);
+        assert_eq!(empty[0].beauty, V::default());
+        assert_eq!(empty[0].environment_radiance, V::default());
+    }
+
+    #[test]
+    fn radiance_aovs_reconstruct_and_transparency_preserves_weighted_light() {
+        let mut j = fixture();
+        j.width = 24;
+        j.height = 16;
+        j.samples = 32;
+        j.environment = V::new(0.2, 0.3, 0.4);
+        j.background = V::new(0.14, 0.07, 0.3);
+        j.transparent_background = true;
+        let (a, _) = render(&j);
+        j.transparent_background = false;
+        let (b, _) = render(&j);
+        assert!(a.iter().any(|p| p.alpha > 0. && p.alpha < 1.));
+        assert!(a.iter().any(|p| p.rectangle_radiance.len() > 0.));
+        assert!(a.iter().any(|p| p.environment_radiance.len() > 0.));
+        for (t, o) in a.iter().zip(b.iter()) {
+            assert_eq!(t.coverage, o.coverage);
+            assert_eq!(t.alpha, t.coverage);
+            assert_eq!(o.alpha, 1.);
+            assert_eq!(t.rectangle_radiance, o.rectangle_radiance);
+            assert_eq!(t.environment_radiance, o.environment_radiance);
+            assert!((t.beauty - t.rectangle_radiance - t.environment_radiance).len() < 1e-5);
+            assert!((o.beauty - t.beauty - j.background * (1. - t.coverage)).len() < 1e-5);
+            if t.alpha == 0. {
+                assert_eq!(t.beauty, V::default());
+            }
+        }
+    }
+
     #[test]
     fn bvh_and_brute_render_exact_match() {
         let mut j = fixture();
@@ -1316,11 +1439,7 @@ mod tests {
         let (a, _) = render(&j);
         j.acceleration = Acceleration::BruteForce;
         let (b, _) = render(&j);
-        assert!(a.iter().zip(b.iter()).all(|(a, b)| a.beauty == b.beauty
-            && a.albedo == b.albedo
-            && a.normal == b.normal
-            && a.depth == b.depth
-            && a.id == b.id));
+        assert!(a.iter().zip(b.iter()).all(|(a, b)| a == b));
     }
     #[test]
     fn random_streams_not_shifted_across_pixels() {
