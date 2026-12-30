@@ -39,6 +39,7 @@ fn scene_diffuse(width: usize, height: usize, samples: u32, seed: u64) -> Job {
         acceleration: Acceleration::Bvh,
         environment: V::new(0.005, 0.007, 0.01),
         background: V::new(0.005, 0.007, 0.01),
+        transparent_background: false,
         camera: Camera {
             position: V::new(0.0, 2.0, 5.8),
             target: V::new(0.0, 0.7, 0.0),
@@ -115,6 +116,7 @@ fn scene_grazing_conductor(width: usize, height: usize, samples: u32, seed: u64)
         acceleration: Acceleration::Bvh,
         environment: V::new(0.02, 0.025, 0.03),
         background: V::new(0.02, 0.025, 0.03),
+        transparent_background: false,
         camera: Camera {
             position: V::new(-3.8, 0.55, 0.0),
             target: V::new(1.2, 0.05, 0.0),
@@ -161,7 +163,8 @@ fn scene_grazing_conductor(width: usize, height: usize, samples: u32, seed: u64)
             id: 9,
             center: V::new(3.2, 1.6, 0.0),
             u: V::new(0.0, 0.9, 0.0),
-            v: V::new(0.0, 0.0, 1.8),
+            // Orient u x v toward -X so the one-sided emitter illuminates the sphere and camera.
+            v: V::new(0.0, 0.0, -1.8),
             radiance: V::new(16.0, 14.5, 12.0),
         },
         extra_lights: vec![],
@@ -213,6 +216,7 @@ fn scene_indirect(width: usize, height: usize, samples: u32, seed: u64) -> Job {
         acceleration: Acceleration::Bvh,
         environment: V::new(0.0, 0.0, 0.0),
         background: V::new(0.0, 0.0, 0.0),
+        transparent_background: false,
         camera: Camera {
             position: V::new(0.0, 1.8, 6.8),
             target: V::new(0.0, 1.55, 0.0),
@@ -551,7 +555,7 @@ fn main() {
         for cfg in &configs {
             let best = rows
                 .iter()
-                .filter(|r| r.config == cfg.name && r.mean_sec <= budget_sec * 1.05)
+                .filter(|r| r.config == cfg.name && r.mean_sec <= budget_sec)
                 .max_by_key(|r| r.spp);
             if let Some(b) = best {
                 println!(

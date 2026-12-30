@@ -852,9 +852,12 @@ struct Stratified {
 // Deterministic, seeded, dimension-aware Halton sequence using distinct prime bases per
 // path dimension and per-pixel, per-dimension Cranley-Patterson rotation for unbiased
 // repeated-seed variance estimation while preserving exact 1D stratification.
-const PRIMES: [u32; 42] = [
+// Covers full max_bounces=12 with multi-light (2 + 12 * 6 = 74 path dimensions).
+const PRIMES: [u32; 74] = [
     2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
-    101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181,
+    101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193,
+    197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307,
+    311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373,
 ];
 struct Halton {
     pixel_key: u64,
@@ -995,7 +998,7 @@ impl Rng {
                 let raw = if let Some(&base) = PRIMES.get(dim) {
                     radical_inverse(q.index, base)
                 } else {
-                    // Weyl fallback beyond the 42-prime table (covers >12 bounces).
+                    // Weyl fallback beyond the 74-prime table.
                     (q.index as f64 * 0.6180339887498949).fract()
                 };
                 let cp = unit24(hash(dim_key ^ 0x517cc1b727220a95)) as f64;
@@ -1915,6 +1918,32 @@ mod tests {
         }
     }
     #[test]
+    fn halton_high_dim_joint_moments_unbiased() {
+        let n = 400u32;
+        let runs = 64u64;
+        let mut joint_42_43 = 0f64;
+        let mut joint_72_73 = 0f64;
+        for seed in 0..runs {
+            for sample in 0..n {
+                let mut r = Rng::halton(seed, 23, sample);
+                let vals: Vec<f64> = (0..74).map(|_| r.uniform() as f64).collect();
+                joint_42_43 += vals[42] * vals[43];
+                joint_72_73 += vals[72] * vals[73];
+            }
+        }
+        let denom = (n as f64) * (runs as f64);
+        let e42 = joint_42_43 / denom;
+        let e72 = joint_72_73 / denom;
+        assert!(
+            (e42 - 0.25).abs() < 0.01,
+            "dims 42/43 expected ~0.25, got {e42}"
+        );
+        assert!(
+            (e72 - 0.25).abs() < 0.01,
+            "dims 72/73 expected ~0.25, got {e72}"
+        );
+    }
+    #[test]
     fn halton_integrates_polynomial_moments_unbiased() {
         let n = 128u32;
         let runs = 64u64;
@@ -2020,6 +2049,7 @@ mod tests {
                     &mut Rng::new(777, s as u64),
                     &mut Counters::default(),
                 )
+                .beauty
                 .0[0] as f64;
                 sum += v;
                 sq += v * v;
