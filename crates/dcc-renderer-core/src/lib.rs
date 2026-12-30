@@ -543,23 +543,26 @@ impl<'a> LightTable<'a> {
             .chain(&job.extra_lights)
             .collect();
         let n = raw.len();
-        let powers: Vec<f32> = raw
+        let powers: Vec<f64> = raw
             .iter()
             .map(|l| {
-                let area = 4. * l.u.cross(l.v).len();
-                let lum =
-                    0.2126 * l.radiance.0[0] + 0.7152 * l.radiance.0[1] + 0.0722 * l.radiance.0[2];
-                (lum.max(0.) * PI * area).max(0.)
+                let area = 4. * l.u.cross(l.v).len() as f64;
+                let lum = 0.2126 * l.radiance.0[0] as f64
+                    + 0.7152 * l.radiance.0[1] as f64
+                    + 0.0722 * l.radiance.0[2] as f64;
+                (lum.max(0.) * std::f64::consts::PI * area).max(0.)
             })
             .collect();
-        let total_power: f32 = powers.iter().sum();
-        let use_power = job.light_selection == LightSelection::Power && total_power > 0.;
+        let total_power: f64 = powers.iter().sum();
+        let use_power = job.light_selection == LightSelection::Power
+            && total_power > 0.
+            && total_power.is_finite();
         let mut accum = 0f32;
         let mut last_positive = 0usize;
         let mut entries = Vec::with_capacity(n);
         for (i, &light) in raw.iter().enumerate() {
             let pmf = if use_power {
-                powers[i] / total_power
+                (powers[i] / total_power) as f32
             } else {
                 1. / n as f32
             };
@@ -847,8 +850,8 @@ struct Stratified {
     cell: u32,
 }
 // Deterministic, seeded, dimension-aware Halton sequence using distinct prime bases per
-// path dimension, digit-shift scrambling (XOR bit-reversal in base 2), and per-pixel
-// Cranley-Patterson rotation for unbiased repeated-seed variance estimation.
+// path dimension and per-pixel, per-dimension Cranley-Patterson rotation for unbiased
+// repeated-seed variance estimation while preserving exact 1D stratification.
 const PRIMES: [u32; 42] = [
     2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
     101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181,
@@ -863,24 +866,19 @@ enum Rng {
     Stratified(Stratified),
     Halton(Halton),
 }
-fn radical_inverse_scrambled(mut index: u32, base: u32, key: u64) -> f64 {
+fn radical_inverse(mut index: u32, base: u32) -> f64 {
     if base == 2 {
-        let scrambled = (index ^ (key as u32)).reverse_bits();
-        return (scrambled as f64) * (1.0 / 4294967296.0);
+        return (index.reverse_bits() as f64) * (1.0 / 4294967296.0);
     }
-    let inv_base = 1.0 / base as f64;
-    let mut f = inv_base;
-    let mut r = 0.0f64;
-    let mut digit_pos = 0u64;
+    let mut reversed = 0u64;
+    let mut denom = 1u64;
     while index > 0 {
-        let d = index % base;
-        let shift = (hash(key ^ digit_pos.wrapping_mul(0x9e3779b97f4a7c15)) % base as u64) as u32;
-        r += ((d + shift) % base) as f64 * f;
-        index /= base;
-        f *= inv_base;
-        digit_pos += 1;
+        let next = index / base;
+        reversed = reversed * base as u64 + (index - next * base) as u64;
+        denom *= base as u64;
+        index = next;
     }
-    r
+    reversed as f64 / denom as f64
 }
 fn hash(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -995,7 +993,7 @@ impl Rng {
                 q.dim += 1;
                 let dim_key = hash(q.pixel_key ^ hash((dim as u64).wrapping_add(1)));
                 let raw = if let Some(&base) = PRIMES.get(dim) {
-                    radical_inverse_scrambled(q.index, base, dim_key)
+                    radical_inverse(q.index, base)
                 } else {
                     // Weyl fallback beyond the 42-prime table (covers >12 bounces).
                     (q.index as f64 * 0.6180339887498949).fract()
@@ -1874,6 +1872,28 @@ mod tests {
                 mode, got.0[0], ref_sum
             );
             assert!((got.0[0] as f64 - ref_sum).abs() / (ref_sum.max(1e-6)) < 0.022);
+        }
+    }
+    #[test]
+    fn halton_radical_inverse_is_bijectively_stratified() {
+        for base in [2u32, 3, 5, 7] {
+            let n = (base * base) as usize;
+            let mut counts = vec![0usize; n];
+            for index in 0..n as u32 {
+                let v = radical_inverse(index, base);
+                assert!((0.0..1.0).contains(&v), "base={base} index={index} v={v}");
+                // Add tiny epsilon before floor because IEEE-754 (k / 49.0) * 49.0 can be k - 1 ULP.
+                let stratum = ((v + 1e-12) * n as f64).floor() as usize;
+                assert!(
+                    (v - stratum as f64 / n as f64).abs() < 1e-14,
+                    "base={base} index={index} v={v} stratum={stratum}"
+                );
+                counts[stratum] += 1;
+            }
+            assert!(
+                counts.iter().all(|&c| c == 1),
+                "base={base} expected 1 sample per stratum, got {counts:?}"
+            );
         }
     }
     #[test]
