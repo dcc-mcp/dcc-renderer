@@ -73,6 +73,8 @@ fn cli_roundtrip() {
     let receipt: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("receipt.json")).unwrap()).unwrap();
     assert_eq!(receipt["samples"], job.samples);
+    assert_eq!(receipt["light_selection"], "uniform");
+    assert_eq!(receipt["light_count"], 1);
     assert_eq!(receipt["transparent_background"], false);
     let mut transparent_job = job.clone();
     transparent_job.transparent_background = true;
@@ -138,5 +140,52 @@ fn cli_roundtrip() {
             .success()
     );
     assert!(!Path::new(&bad_out).exists());
+    // Multi-light + Halton + power-proportional selection roundtrip.
+    let mut ml: serde_json::Value = serde_json::from_str(scene).unwrap();
+    ml["sampling"] = serde_json::json!("halton");
+    ml["light_selection"] = serde_json::json!("power");
+    ml["extra_lights"] = serde_json::json!([{
+        "id": 10,
+        "center": [2.2, 3.8, 0.8],
+        "u": [0.9, 0.0, 0.0],
+        "v": [0.0, 0.0, 0.9],
+        "radiance": [1.5, 1.8, 2.2]
+    }]);
+    let ml_path = root.join("ml_job.json");
+    fs::write(&ml_path, serde_json::to_vec(&ml).unwrap()).unwrap();
+    let ml_out = root.join("ml_render");
+    let ml_status = Command::new(exe)
+        .arg(&ml_path)
+        .arg(&ml_out)
+        .output()
+        .unwrap();
+    assert!(
+        ml_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ml_status.stderr)
+    );
+    let ml_receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(ml_out.join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(ml_receipt["sampling"], "halton");
+    assert_eq!(ml_receipt["light_selection"], "power");
+    assert_eq!(ml_receipt["light_count"], 2);
+    let ml_job: Job = serde_json::from_value(ml).unwrap();
+    let ml_expected = ml_job.prepare().unwrap().render();
+    let ml_beauty = read_first_rgba_layer_from_file(
+        ml_out.join("beauty.exr"),
+        |size, _| vec![vec![[0f32; 3]; size.width()]; size.height()],
+        |pixels, pos, (r, g, b, _): (f32, f32, f32, f32)| pixels[pos.y()][pos.x()] = [r, g, b],
+    )
+    .unwrap();
+    for (actual, expected) in ml_beauty
+        .layer_data
+        .channel_data
+        .pixels
+        .iter()
+        .flatten()
+        .zip(&ml_expected.pixels)
+    {
+        assert_eq!(*actual, expected.beauty.0, "multi-light beauty");
+    }
     fs::remove_dir_all(root).unwrap();
 }
