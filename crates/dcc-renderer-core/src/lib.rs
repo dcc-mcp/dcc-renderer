@@ -1,0 +1,1562 @@
+use serde::{Deserialize, Serialize};
+use std::ops::{Add, Div, Mul, Neg, Sub};
+const PI: f32 = std::f32::consts::PI;
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(transparent)]
+pub struct V(pub [f32; 3]);
+impl V {
+    pub fn new(x: f32, y: f32, z: f32) -> Self {
+        Self([x, y, z])
+    }
+    fn dot(self, b: Self) -> f32 {
+        self.0[0] * b.0[0] + self.0[1] * b.0[1] + self.0[2] * b.0[2]
+    }
+    fn cross(self, b: Self) -> Self {
+        Self::new(
+            self.0[1] * b.0[2] - self.0[2] * b.0[1],
+            self.0[2] * b.0[0] - self.0[0] * b.0[2],
+            self.0[0] * b.0[1] - self.0[1] * b.0[0],
+        )
+    }
+    fn len(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+    fn unit(self) -> Self {
+        self / self.len()
+    }
+    fn splat(x: f32) -> Self {
+        Self([x; 3])
+    }
+    fn finite(self) -> bool {
+        self.0.iter().all(|x| x.is_finite())
+    }
+    fn valid_color(self) -> bool {
+        self.finite() && self.0.iter().all(|x| *x >= 0. && *x <= 1.)
+    }
+}
+impl Add for V {
+    type Output = V;
+    fn add(self, b: V) -> V {
+        V::new(self.0[0] + b.0[0], self.0[1] + b.0[1], self.0[2] + b.0[2])
+    }
+}
+impl Sub for V {
+    type Output = V;
+    fn sub(self, b: V) -> V {
+        self + (-b)
+    }
+}
+impl Mul<f32> for V {
+    type Output = V;
+    fn mul(self, b: f32) -> V {
+        V(self.0.map(|x| x * b))
+    }
+}
+impl Mul for V {
+    type Output = V;
+    fn mul(self, b: V) -> V {
+        V::new(self.0[0] * b.0[0], self.0[1] * b.0[1], self.0[2] * b.0[2])
+    }
+}
+impl Div<f32> for V {
+    type Output = V;
+    fn div(self, b: f32) -> V {
+        self * (1. / b)
+    }
+}
+impl Neg for V {
+    type Output = V;
+    fn neg(self) -> V {
+        self * (-1.)
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Camera {
+    pub position: V,
+    pub target: V,
+    pub up: V,
+    pub vertical_fov_deg: f32,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Material {
+    pub base_color: V,
+    pub metallic: f32,
+    pub roughness: f32,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Shape {
+    Sphere { center: V, radius: f32 },
+    Quad { center: V, u: V, v: V },
+    Triangle { a: V, b: V, c: V },
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Object {
+    pub id: u32,
+    pub material: usize,
+    pub shape: Shape,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Light {
+    pub id: u32,
+    pub center: V,
+    pub u: V,
+    pub v: V,
+    pub radiance: V,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Acceleration {
+    Bvh,
+    BruteForce,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Sampling {
+    Random,
+    Stratified,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MicrofacetSampling {
+    Ndf,
+    Vndf,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+    pub schema_version: u32,
+    pub max_bounces: u32,
+    pub sampling: Sampling,
+    pub microfacet_sampling: MicrofacetSampling,
+    pub acceleration: Acceleration,
+    pub environment: V,
+    pub camera: Camera,
+    pub width: usize,
+    pub height: usize,
+    pub samples: u32,
+    pub seed: u64,
+    pub threads: usize,
+    pub materials: Vec<Material>,
+    pub objects: Vec<Object>,
+    pub light: Light,
+    pub background: V,
+}
+impl Job {
+    fn validate(&self) -> Result<(), String> {
+        let c = &self.camera;
+        if self.schema_version != 3
+            || !(1..=12).contains(&self.max_bounces)
+            || self.width == 0
+            || self.height == 0
+            || self.width > 4096
+            || self.height > 4096
+            || self.samples == 0
+            || self.samples > 4096
+            || !(1..=4).contains(&self.threads)
+        {
+            return Err("invalid version, dimensions, sample budget or threads (1..=4)".into());
+        }
+        if !c.position.finite()
+            || !c.target.finite()
+            || !c.up.finite()
+            || c.vertical_fov_deg <= 0.
+            || c.vertical_fov_deg >= 179.
+            || !(c.target - c.position).cross(c.up).len().is_finite()
+            || (c.target - c.position).cross(c.up).len() < 1e-6
+        {
+            return Err("invalid camera basis".into());
+        }
+        if !self.background.finite()
+            || self.background.0.iter().any(|x| *x < 0.)
+            || !self.environment.finite()
+            || self.environment.0.iter().any(|x| *x < 0.)
+        {
+            return Err("invalid background".into());
+        }
+        for m in &self.materials {
+            if !m.base_color.valid_color()
+                || !(0.0..=1.).contains(&m.metallic)
+                || !(0.04..=1.).contains(&m.roughness)
+            {
+                return Err("invalid material".into());
+            }
+        }
+        let mut ids = std::collections::HashSet::new();
+        for o in &self.objects {
+            if o.id == 0
+                || o.id > 16_777_215
+                || !ids.insert(o.id)
+                || o.material >= self.materials.len()
+            {
+                return Err("invalid object id or material".into());
+            }
+            match &o.shape {
+                Shape::Sphere { center, radius } => {
+                    if !center.finite() || !radius.is_finite() || *radius <= 0. {
+                        return Err("invalid sphere".into());
+                    }
+                }
+                Shape::Quad { center, u, v } => {
+                    if !valid_quad(*center, *u, *v) {
+                        return Err("invalid orthogonal quad".into());
+                    }
+                }
+                Shape::Triangle { a, b, c } => {
+                    if !a.finite()
+                        || !b.finite()
+                        || !c.finite()
+                        || (*b - *a).cross(*c - *a).len() < 1e-6
+                    {
+                        return Err("invalid triangle".into());
+                    }
+                }
+            }
+        }
+        let l = &self.light;
+        if l.id == 0
+            || l.id > 16_777_215
+            || !ids.insert(l.id)
+            || !valid_quad(l.center, l.u, l.v)
+            || !l.radiance.finite()
+            || l.radiance.0.iter().any(|x| *x < 0.)
+        {
+            return Err("invalid light".into());
+        }
+        Ok(())
+    }
+}
+fn valid_quad(c: V, u: V, v: V) -> bool {
+    c.finite()
+        && u.finite()
+        && v.finite()
+        && u.cross(v).len() > 1e-6
+        && u.dot(v).abs() / (u.len() * v.len()) < 1e-5
+}
+#[derive(Clone, Copy)]
+struct Ray {
+    origin: V,
+    dir: V,
+}
+#[derive(Clone, Copy, Default)]
+pub struct Pixel {
+    pub beauty: V,
+    pub albedo: V,
+    pub normal: V,
+    pub depth: f32,
+    pub id: u32,
+}
+#[derive(Clone, Copy)]
+struct Hit {
+    dist: f32,
+    n: V,
+    material: usize,
+    id: u32,
+}
+fn quad(ray: Ray, center: V, u: V, v: V) -> Option<(f32, V)> {
+    let n = u.cross(v).unit();
+    let denom = n.dot(ray.dir);
+    if denom.abs() < 1e-7 {
+        return None;
+    }
+    let t = n.dot(center - ray.origin) / denom;
+    if t <= 1e-4 {
+        return None;
+    }
+    let p = ray.origin + ray.dir * t - center;
+    if p.dot(u).abs() > u.dot(u) || p.dot(v).abs() > v.dot(v) {
+        return None;
+    }
+    Some((t, if denom < 0. { n } else { -n }))
+}
+fn intersect(ray: Ray, shape: &Shape) -> Option<(f32, V)> {
+    match *shape {
+        Shape::Sphere { center, radius } => {
+            let oc = ray.origin - center;
+            let b = oc.dot(ray.dir);
+            let d = b * b - (oc.dot(oc) - radius * radius);
+            if d < 0. {
+                return None;
+            }
+            let near = -b - d.sqrt();
+            let far = -b + d.sqrt();
+            let t = if near > 1e-4 { near } else { far };
+            if t <= 1e-4 {
+                return None;
+            }
+            let n = (ray.origin + ray.dir * t - center).unit();
+            Some((t, if n.dot(ray.dir) < 0. { n } else { -n }))
+        }
+        Shape::Quad { center, u, v } => quad(ray, center, u, v),
+        Shape::Triangle { a, b, c } => {
+            let ab = b - a;
+            let ac = c - a;
+            let cross = ray.dir.cross(ac);
+            let det = ab.dot(cross);
+            if det.abs() < 1e-7 {
+                return None;
+            }
+            let u = (ray.origin - a).dot(cross) / det;
+            if !(0.0..=1.).contains(&u) {
+                return None;
+            }
+            let q = (ray.origin - a).cross(ab);
+            let v = ray.dir.dot(q) / det;
+            if v < 0. || u + v > 1. {
+                return None;
+            }
+            let t = ac.dot(q) / det;
+            if t <= 1e-4 {
+                return None;
+            }
+            let n = ab.cross(ac).unit();
+            Some((t, if n.dot(ray.dir) < 0. { n } else { -n }))
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Bounds {
+    lo: V,
+    hi: V,
+}
+impl Bounds {
+    fn points(points: &[V]) -> Self {
+        let mut lo = V::splat(f32::INFINITY);
+        let mut hi = V::splat(-f32::INFINITY);
+        for p in points {
+            for i in 0..3 {
+                lo.0[i] = lo.0[i].min(p.0[i]);
+                hi.0[i] = hi.0[i].max(p.0[i]);
+            }
+        }
+        Self { lo, hi }
+    }
+    fn shape(s: &Shape) -> Self {
+        let b = match *s {
+            Shape::Sphere { center, radius } => Self {
+                lo: center - V::splat(radius),
+                hi: center + V::splat(radius),
+            },
+            Shape::Quad { center, u, v } => Self::points(&[
+                center - u - v,
+                center + u - v,
+                center + u + v,
+                center - u + v,
+            ]),
+            Shape::Triangle { a, b, c } => Self::points(&[a, b, c]),
+        };
+        Self {
+            lo: b.lo - V::splat(1e-5),
+            hi: b.hi + V::splat(1e-5),
+        }
+    }
+    fn union(self, b: Self) -> Self {
+        Self {
+            lo: V::new(
+                self.lo.0[0].min(b.lo.0[0]),
+                self.lo.0[1].min(b.lo.0[1]),
+                self.lo.0[2].min(b.lo.0[2]),
+            ),
+            hi: V::new(
+                self.hi.0[0].max(b.hi.0[0]),
+                self.hi.0[1].max(b.hi.0[1]),
+                self.hi.0[2].max(b.hi.0[2]),
+            ),
+        }
+    }
+    fn near(self, r: Ray, max: f32) -> Option<f32> {
+        let mut lo = 0.0001f32;
+        let mut hi = max;
+        for i in 0..3 {
+            if r.dir.0[i].abs() < 1e-12 {
+                if r.origin.0[i] < self.lo.0[i] || r.origin.0[i] > self.hi.0[i] {
+                    return None;
+                }
+            } else {
+                let a = (self.lo.0[i] - r.origin.0[i]) / r.dir.0[i];
+                let b = (self.hi.0[i] - r.origin.0[i]) / r.dir.0[i];
+                lo = lo.max(a.min(b));
+                hi = hi.min(a.max(b));
+                if hi < lo {
+                    return None;
+                }
+            }
+        }
+        Some(lo)
+    }
+}
+enum Node {
+    Leaf {
+        bounds: Bounds,
+        ids: Vec<usize>,
+    },
+    Branch {
+        bounds: Bounds,
+        left: Box<Node>,
+        right: Box<Node>,
+    },
+}
+impl Node {
+    fn bounds(&self) -> Bounds {
+        match self {
+            Self::Leaf { bounds, .. } | Self::Branch { bounds, .. } => *bounds,
+        }
+    }
+    fn build(bounds: &[Bounds], mut ids: Vec<usize>) -> Self {
+        let all = ids
+            .iter()
+            .map(|i| bounds[*i])
+            .reduce(|a, b| a.union(b))
+            .unwrap();
+        if ids.len() <= 4 {
+            return Self::Leaf { bounds: all, ids };
+        }
+        let span = all.hi - all.lo;
+        let axis = (0..3)
+            .max_by(|a, b| span.0[*a].total_cmp(&span.0[*b]))
+            .unwrap();
+        ids.sort_by(|a, b| {
+            (bounds[*a].lo.0[axis] + bounds[*a].hi.0[axis])
+                .total_cmp(&(bounds[*b].lo.0[axis] + bounds[*b].hi.0[axis]))
+                .then(a.cmp(b))
+        });
+        let right = ids.split_off(ids.len() / 2);
+        Self::Branch {
+            bounds: all,
+            left: Box::new(Self::build(bounds, ids)),
+            right: Box::new(Self::build(bounds, right)),
+        }
+    }
+    fn query(
+        &self,
+        job: &Job,
+        r: Ray,
+        max: f32,
+        best: &mut Option<(usize, Hit)>,
+        s: &mut Counters,
+    ) {
+        s.aabb_tests += 1;
+        if self
+            .bounds()
+            .near(r, best.map_or(max, |x| x.1.dist))
+            .is_none()
+        {
+            return;
+        }
+        match self {
+            Self::Leaf { ids, .. } => {
+                for &i in ids {
+                    test_object(job, i, r, max, best, s)
+                }
+            }
+            Self::Branch { left, right, .. } => {
+                s.aabb_tests += 2;
+                let limit = best.map_or(max, |x| x.1.dist);
+                let a = left.bounds().near(r, limit);
+                let b = right.bounds().near(r, limit);
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        if a <= b {
+                            left.query(job, r, max, best, s);
+                            right.query(job, r, max, best, s)
+                        } else {
+                            right.query(job, r, max, best, s);
+                            left.query(job, r, max, best, s)
+                        }
+                    }
+                    (Some(_), None) => left.query(job, r, max, best, s),
+                    (None, Some(_)) => right.query(job, r, max, best, s),
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+}
+fn test_object(
+    job: &Job,
+    i: usize,
+    r: Ray,
+    max: f32,
+    best: &mut Option<(usize, Hit)>,
+    s: &mut Counters,
+) {
+    s.primitive_tests += 1;
+    let o = &job.objects[i];
+    if let Some((dist, n)) = intersect(r, &o.shape)
+        && dist < max
+        && best
+            .as_ref()
+            .is_none_or(|(j, h)| dist < h.dist || (dist == h.dist && i < *j))
+    {
+        *best = Some((
+            i,
+            Hit {
+                dist,
+                n,
+                material: o.material,
+                id: o.id,
+            },
+        ))
+    }
+}
+struct Scene<'a> {
+    job: &'a Job,
+    bvh: Option<Node>,
+}
+impl<'a> Scene<'a> {
+    fn new(job: &'a Job) -> Self {
+        let bvh = if job.acceleration == Acceleration::Bvh && !job.objects.is_empty() {
+            let b = job
+                .objects
+                .iter()
+                .map(|o| Bounds::shape(&o.shape))
+                .collect::<Vec<_>>();
+            Some(Node::build(&b, (0..b.len()).collect()))
+        } else {
+            None
+        };
+        Self { job, bvh }
+    }
+    fn hit(&self, r: Ray, max: f32, s: &mut Counters) -> Option<Hit> {
+        let mut best = None;
+        if let Some(root) = &self.bvh {
+            root.query(self.job, r, max, &mut best, s)
+        } else {
+            for i in 0..self.job.objects.len() {
+                test_object(self.job, i, r, max, &mut best, s)
+            }
+        }
+        best.map(|(_, h)| h)
+    }
+}
+#[cfg(test)]
+fn hit(job: &Job, r: Ray, max: f32) -> Option<Hit> {
+    Scene::new(job).hit(r, max, &mut Counters::default())
+}
+struct Basis {
+    forward: V,
+    right: V,
+    up: V,
+    scale: f32,
+}
+impl Basis {
+    fn camera(job: &Job) -> Self {
+        let c = &job.camera;
+        let forward = (c.target - c.position).unit();
+        let right = forward.cross(c.up).unit();
+        Self {
+            forward,
+            right,
+            up: right.cross(forward),
+            scale: (c.vertical_fov_deg.to_radians() * 0.5).tan(),
+        }
+    }
+    fn ray(&self, job: &Job, x: f32, y: f32) -> Ray {
+        let sx =
+            (2. * x / job.width as f32 - 1.) * self.scale * job.width as f32 / job.height as f32;
+        let sy = (1. - 2. * y / job.height as f32) * self.scale;
+        Ray {
+            origin: job.camera.position,
+            dir: (self.forward + self.right * sx + self.up * sy).unit(),
+        }
+    }
+}
+fn mix(a: V, b: V, t: f32) -> V {
+    a * (1. - t) + b * t
+}
+fn bsdf(m: &Material, n: V, wo: V, wi: V) -> V {
+    let nv = n.dot(wo).max(0.);
+    let nl = n.dot(wi).max(0.);
+    if nv < 1e-6 || nl < 1e-6 {
+        return V::default();
+    }
+    let h = (wi + wo).unit();
+    let nh = n.dot(h).max(0.);
+    let vh = wo.dot(h).max(0.);
+    let a = m.roughness * m.roughness;
+    let a2 = a * a;
+    let d = ggx_d(m, nh);
+    let g1 = |nv: f32| 2. * nv / (nv + (a2 + (1. - a2) * nv * nv).sqrt());
+    let f0 = mix(V::splat(0.04), m.base_color, m.metallic);
+    let f = f0 + (V::splat(1.) - f0) * (1. - vh).powi(5);
+    let spec = f * (d * g1(nv) * g1(nl) / (4. * nv * nl));
+    let diffuse = (V::splat(1.) - f) * m.base_color * ((1. - m.metallic) / PI);
+    diffuse + spec
+}
+// Specular choice supports the original NDF and the spherical-cap GGX VNDF; diffuse is cosine hemisphere.
+// Null events (sampled microfacet facing away or reflected below the macro surface) terminate without resampling.
+fn spec_prob(m: &Material) -> f32 {
+    0.25 + 0.75 * m.metallic
+}
+fn ggx_d(m: &Material, nh: f32) -> f32 {
+    let a = m.roughness * m.roughness;
+    let a2 = a * a;
+    let t = (1. - nh * nh) + a2 * nh * nh;
+    a2 / (PI * t * t)
+}
+fn bsdf_pdf(m: &Material, n: V, wo: V, wi: V, method: MicrofacetSampling) -> f32 {
+    let nl = n.dot(wi);
+    if nl <= 0. || n.dot(wo) <= 0. {
+        return 0.;
+    }
+    let h = (wo + wi).unit();
+    let vh = wo.dot(h);
+    let nh = n.dot(h).max(0.);
+    if vh <= 0. {
+        return 0.;
+    }
+    let d = ggx_d(m, nh);
+    let weighted_spec = match method {
+        MicrofacetSampling::Ndf => spec_prob(m) * d * nh / (4. * vh),
+        MicrofacetSampling::Vndf => {
+            // Heitz (2018) eqs. 3,17. Cancel wh with reflection Jacobian and simplify G1/nv.
+            let nv = n.dot(wo);
+            let a = m.roughness * m.roughness;
+            let a2 = a * a;
+            spec_prob(m) * d / (2. * (nv + (a2 + (1. - a2) * nv * nv).sqrt()))
+        }
+    };
+    weighted_spec + (1. - spec_prob(m)) * nl / PI
+}
+fn local_to_world(n: V, l: V) -> V {
+    let tangent = if n.0[1].abs() < 0.99 {
+        V::new(0., 1., 0.).cross(n).unit()
+    } else {
+        V::new(1., 0., 0.).cross(n).unit()
+    };
+    let bitangent = n.cross(tangent);
+    (tangent * l.0[0] + bitangent * l.0[1] + n * l.0[2]).unit()
+}
+// Dupuy & Benyoub (2023), DOI: 10.1111/cgf.14867. Sample the stretched hemisphere's
+// reflected spherical cap uniformly, construct the half vector, and map back to ellipsoid.
+// Isotropic world-space form avoids building a separate stretched-view tangent frame.
+fn visible_normal(n: V, wo: V, alpha: f32, u: f32, phi: f32) -> Option<V> {
+    let stretched = (wo * alpha + n * ((1. - alpha) * wo.dot(n))).unit();
+    let cap_height = 1. - u * (1. + stretched.dot(n));
+    let circle_radius = (1. - cap_height * cap_height).max(0.).sqrt();
+    let direction = local_to_world(
+        n,
+        V::new(
+            circle_radius * phi.cos(),
+            circle_radius * phi.sin(),
+            cap_height,
+        ),
+    );
+    let halfway = direction + stretched;
+    let h = halfway * alpha + n * ((1. - alpha) * halfway.dot(n).max(0.));
+    if h.dot(h) == 0. { None } else { Some(h.unit()) }
+}
+fn sample_bsdf(
+    m: &Material,
+    n: V,
+    wo: V,
+    r: &mut Rng,
+    method: MicrofacetSampling,
+) -> Option<(V, f32)> {
+    let choose = r.uniform();
+    let u = r.uniform();
+    let phi = 2. * PI * r.uniform();
+    let wi = if choose < spec_prob(m) {
+        let a = m.roughness * m.roughness;
+        let h = match method {
+            MicrofacetSampling::Ndf => {
+                let a2 = a * a;
+                let cos = ((1. - u) / ((1. - u) + a2 * u)).sqrt();
+                let sin = (1. - cos * cos).max(0.).sqrt();
+                local_to_world(n, V::new(sin * phi.cos(), sin * phi.sin(), cos))
+            }
+            MicrofacetSampling::Vndf => visible_normal(n, wo, a, u, phi)?,
+        };
+        let wh = wo.dot(h);
+        if wh <= 0. {
+            return None;
+        }
+        (h * (2. * wh) - wo).unit()
+    } else {
+        let sin = u.sqrt();
+        let cos = (1. - u).sqrt();
+        local_to_world(n, V::new(sin * phi.cos(), sin * phi.sin(), cos))
+    };
+    if n.dot(wi) <= 0. {
+        return None;
+    }
+    let pdf = bsdf_pdf(m, n, wo, wi, method);
+    if pdf <= 0. { None } else { Some((wi, pdf)) }
+}
+fn power(a: f32, b: f32) -> f32 {
+    let m = a.max(b);
+    if m <= 0. {
+        return 0.;
+    }
+    let a = a / m;
+    let b = b / m;
+    a * a / (a * a + b * b)
+}
+fn light_pdf(l: &Light, p: V, lp: V) -> f32 {
+    let delta = lp - p;
+    let d2 = delta.dot(delta);
+    let wi = delta / d2.sqrt();
+    let cosine = l.u.cross(l.v).unit().dot(-wi);
+    if cosine <= 0. {
+        0.
+    } else {
+        d2 / (4. * l.u.cross(l.v).len() * cosine)
+    }
+}
+// Independent randomized 2-D jittered cells for camera, NEE, and BSDF directions;
+// independent 1-D strata for BSDF mixture choice. Each requested finite sample budget
+// is stratified, including non-powers of two; this is not claimed to be Owen or progressive Sobol.
+struct Stratified {
+    pixel_key: u64,
+    index: u32,
+    count: u32,
+    nx: u32,
+    dim: u32,
+    last_group: u32,
+    cell: u32,
+}
+enum Rng {
+    Random(u64),
+    Stratified(Stratified),
+}
+fn hash(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+fn unit24(z: u64) -> f32 {
+    (z >> 40) as f32 / 16777216.
+}
+fn grid_width(count: u32) -> u32 {
+    let mut nx = (count as f32).sqrt() as u32;
+    while !count.is_multiple_of(nx) {
+        nx -= 1
+    }
+    nx
+}
+// Invertible permutation over a power-of-two domain; cycle walk restricts it to 0..count.
+// Each operation is bijective on the masked domain, incl multiplication by an odd key.
+fn permute(index: u32, count: u32, key: u64) -> u32 {
+    let mask = count.next_power_of_two() - 1;
+    let k = key as u32;
+    let odd = ((key >> 32) as u32) | 1;
+    let mut x = index;
+    loop {
+        x = x.wrapping_add(k) & mask;
+        x ^= x >> 3;
+        x = x.wrapping_mul(odd) & mask;
+        x ^= x >> 5;
+        x = x.wrapping_add((key >> 15) as u32) & mask;
+        if x < count {
+            return x;
+        }
+    }
+}
+impl Rng {
+    fn new(seed: u64, index: u64) -> Self {
+        Self::Random(hash(seed ^ hash(index.wrapping_add(0x9e3779b97f4a7c15))))
+    }
+    fn stratified(seed: u64, pixel: u64, sample: u32, count: u32, nx: u32) -> Self {
+        Self::Stratified(Stratified {
+            pixel_key: hash(seed ^ hash(pixel)),
+            index: sample,
+            count,
+            nx,
+            dim: 0,
+            last_group: u32::MAX,
+            cell: 0,
+        })
+    }
+    fn uniform(&mut self) -> f32 {
+        match self {
+            Self::Random(state) => {
+                *state = state.wrapping_add(0x9e3779b97f4a7c15);
+                unit24(hash(*state))
+            }
+            Self::Stratified(s) => {
+                let dim = s.dim;
+                s.dim += 1;
+                let (group, coordinate, group_width) = if dim < 2 {
+                    (0, dim, s.nx)
+                } else {
+                    let bounce = (dim - 2) / 5;
+                    let d = (dim - 2) % 5;
+                    match d {
+                        0 | 1 => (1 + bounce * 3, d, s.nx),
+                        2 => (2 + bounce * 3, 0, s.count),
+                        _ => (3 + bounce * 3, d - 3, s.nx),
+                    }
+                };
+                if group != s.last_group {
+                    s.last_group = group;
+                    s.cell = permute(s.index, s.count, hash(s.pixel_key ^ hash(group as u64)));
+                }
+                let (stratum, size) = if coordinate == 0 {
+                    (s.cell % group_width, group_width)
+                } else {
+                    (s.cell / group_width, s.count / group_width)
+                };
+                let jitter = unit24(hash(
+                    s.pixel_key
+                        ^ hash(0x619420ab_207d3419u64 ^ ((dim as u64) << 32) ^ (s.index as u64)),
+                ));
+                (((stratum as f64 + jitter as f64) / size as f64) as f32)
+                    .min(f32::from_bits(0x3f7fffff))
+            }
+        }
+    }
+}
+#[derive(Default, Serialize)]
+pub struct Counters {
+    pub primary_rays: u64,
+    pub secondary_rays: u64,
+    pub shadow_rays: u64,
+    pub blocked_shadow_rays: u64,
+    pub primitive_tests: u64,
+    pub aabb_tests: u64,
+    pub emitter_hits: u64,
+    pub indirect_surface_events: u64,
+    pub null_bsdf_events: u64,
+}
+impl Counters {
+    fn merge(&mut self, b: Self) {
+        self.primary_rays += b.primary_rays;
+        self.secondary_rays += b.secondary_rays;
+        self.shadow_rays += b.shadow_rays;
+        self.blocked_shadow_rays += b.blocked_shadow_rays;
+        self.primitive_tests += b.primitive_tests;
+        self.aabb_tests += b.aabb_tests;
+        self.emitter_hits += b.emitter_hits;
+        self.indirect_surface_events += b.indirect_surface_events;
+        self.null_bsdf_events += b.null_bsdf_events;
+    }
+}
+fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> V {
+    let job = scene.job;
+    let l = &job.light;
+    let ln = l.u.cross(l.v).unit();
+    let mut radiance = V::default();
+    let mut throughput = V::splat(1.);
+    let mut previous: Option<(V, f32)> = None;
+    for depth in 0..=job.max_bounces {
+        if depth == 0 {
+            stats.primary_rays += 1
+        } else {
+            stats.secondary_rays += 1
+        }
+        let h = scene.hit(r, f32::INFINITY, stats);
+        if let Some((t, _)) = quad(r, l.center, l.u, l.v)
+            && t < h.map_or(f32::INFINITY, |h| h.dist)
+        {
+            // Emitter is opaque on both sides; emits from the oriented front only.
+            if ln.dot(-r.dir) > 0. {
+                stats.emitter_hits += 1;
+                let weight = previous.map_or(1., |(p, pdf)| {
+                    power(pdf, light_pdf(l, p, r.origin + r.dir * t))
+                });
+                radiance = radiance + throughput * l.radiance * weight
+            }
+            break;
+        }
+        let Some(h) = h else {
+            radiance = radiance
+                + throughput
+                    * if depth == 0 {
+                        job.background
+                    } else {
+                        job.environment
+                    };
+            break;
+        };
+        if depth == job.max_bounces {
+            break;
+        }
+        if depth > 0 {
+            stats.indirect_surface_events += 1
+        }
+        let p = r.origin + r.dir * h.dist;
+        let wo = -r.dir;
+        let m = &job.materials[h.material];
+        let lp = l.center + l.u * (2. * rng.uniform() - 1.) + l.v * (2. * rng.uniform() - 1.);
+        let delta = lp - p;
+        let dist = delta.len();
+        let wi = delta / dist;
+        let nl = h.n.dot(wi).max(0.);
+        let pdf_l = light_pdf(l, p, lp);
+        if nl > 0. && pdf_l > 0. {
+            stats.shadow_rays += 1;
+            let shadow = Ray {
+                origin: p + h.n * 1e-4,
+                dir: wi,
+            };
+            if scene.hit(shadow, dist - 2e-4, stats).is_some() {
+                stats.blocked_shadow_rays += 1
+            } else {
+                let pdf_b = bsdf_pdf(m, h.n, wo, wi, job.microfacet_sampling);
+                radiance = radiance
+                    + throughput
+                        * bsdf(m, h.n, wo, wi)
+                        * l.radiance
+                        * (nl * power(pdf_l, pdf_b) / pdf_l)
+            }
+        }
+        let Some((wi, pdf)) = sample_bsdf(m, h.n, wo, rng, job.microfacet_sampling) else {
+            stats.null_bsdf_events += 1;
+            break;
+        };
+        throughput = throughput * bsdf(m, h.n, wo, wi) * (h.n.dot(wi).max(0.) / pdf);
+        previous = Some((p, pdf));
+        r = Ray {
+            origin: p + h.n * 1e-4,
+            dir: wi,
+        };
+    }
+    radiance
+}
+fn render(job: &Job) -> (Vec<Pixel>, Counters) {
+    let basis = Basis::camera(job);
+    let scene = Scene::new(job);
+    let nx = grid_width(job.samples);
+    let width = job.width;
+    let mut pix = vec![Pixel::default(); width * job.height];
+    let chunk = width * job.height.div_ceil(job.threads);
+    let results = std::thread::scope(|scope| {
+        let mut jobs = vec![];
+        for (segment, row) in pix.chunks_mut(chunk).enumerate() {
+            let basis = &basis;
+            let scene = &scene;
+            jobs.push(scope.spawn(move || {
+                let mut stats = Counters::default();
+                for (offset, px) in row.iter_mut().enumerate() {
+                    let i = segment * chunk + offset;
+                    let (x, y) = ((i % width) as f32, (i / width) as f32);
+                    let mut sum = V::default();
+                    for sample in 0..job.samples {
+                        let mut rng = match job.sampling {
+                            Sampling::Random => {
+                                Rng::new(job.seed, (i as u64) * 4096 + sample as u64)
+                            }
+                            Sampling::Stratified => {
+                                Rng::stratified(job.seed, i as u64, sample, job.samples, nx)
+                            }
+                        };
+                        let r = basis.ray(job, x + rng.uniform(), y + rng.uniform());
+                        sum = sum + shade(scene, r, &mut rng, &mut stats)
+                    }
+                    px.beauty = sum / job.samples as f32;
+                    let r = basis.ray(job, x + 0.5, y + 0.5);
+                    let h = scene.hit(r, f32::INFINITY, &mut Counters::default());
+                    let l = &job.light;
+                    if let Some((t, n)) = quad(r, l.center, l.u, l.v)
+                        .filter(|(t, _)| *t < h.map_or(f32::INFINITY, |h| h.dist))
+                    {
+                        px.id = l.id;
+                        px.normal = n;
+                        px.depth = t * r.dir.dot(basis.forward);
+                    } else if let Some(h) = h {
+                        px.id = h.id;
+                        px.normal = h.n;
+                        px.albedo = job.materials[h.material].base_color;
+                        px.depth = h.dist * r.dir.dot(basis.forward)
+                    }
+                }
+                stats
+            }));
+        }
+        jobs.into_iter()
+            .map(|j| j.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut total = Counters::default();
+    for r in results {
+        total.merge(r);
+    }
+    (pix, total)
+}
+
+/// A borrowed job whose external values have been checked once.
+pub struct PreparedJob<'a>(&'a Job);
+impl Job {
+    pub fn prepare(&self) -> Result<PreparedJob<'_>, String> {
+        self.validate()?;
+        Ok(PreparedJob(self))
+    }
+}
+/// Scene-linear pixels and actual work counters.
+pub struct RenderOutput {
+    pub pixels: Vec<Pixel>,
+    pub counters: Counters,
+    pub strata: Option<[u32; 2]>,
+}
+impl PreparedJob<'_> {
+    pub fn render(&self) -> RenderOutput {
+        let (pixels, counters) = render(self.0);
+        let strata = (self.0.sampling == Sampling::Stratified).then(|| {
+            let w = grid_width(self.0.samples);
+            [w, self.0.samples / w]
+        });
+        RenderOutput {
+            pixels,
+            counters,
+            strata,
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Job {
+        let j: Job = serde_json::from_str(include_str!("../../../examples/spheres.json")).unwrap();
+        j.validate().unwrap();
+        j
+    }
+    #[test]
+    fn center_camera_ray() {
+        let j = fixture();
+        let b = Basis::camera(&j);
+        assert!((b.ray(&j, j.width as f32 / 2., j.height as f32 / 2.).dir - b.forward).len() < 1e-6)
+    }
+    #[test]
+    fn sphere_visibility() {
+        let j = fixture();
+        let r = Ray {
+            origin: V::new(0., 0.91, 4.),
+            dir: V::new(0., 0., -1.),
+        };
+        let h = hit(&j, r, 10.).unwrap();
+        assert_eq!(h.id, 3);
+        assert!(hit(&j, r, 0.1).is_none());
+        assert!((h.dist - 3.27).abs() < 1e-4)
+    }
+    #[test]
+    fn ggx_energy_and_reciprocity() {
+        let n = V::new(0., 1., 0.);
+        let wo = V::new(0., 1., 0.);
+        let m = Material {
+            base_color: V::splat(0.8),
+            metallic: 0.,
+            roughness: 0.5,
+        };
+        let mut sum = V::default();
+        let nr = 200000;
+        let mut r = Rng::new(5, 0);
+        for _ in 0..nr {
+            let z = r.uniform();
+            let phi = 2. * PI * r.uniform();
+            let q = (1. - z * z).sqrt();
+            let wi = V::new(q * phi.cos(), z, q * phi.sin());
+            let f = bsdf(&m, n, wo, wi);
+            assert!((f - bsdf(&m, n, wi, wo)).len() < 1e-4);
+            sum = sum + f * (z * 2. * PI / nr as f32)
+        }
+        assert!(sum.0.iter().all(|v| *v > 0.6 && *v <= 1.0))
+    }
+    #[test]
+    fn deterministic_across_thread_count() {
+        let mut j = fixture();
+        j.width = 16;
+        j.height = 10;
+        j.samples = 4;
+        j.threads = 1;
+        let (a, _) = render(&j);
+        j.threads = 3;
+        let (b, _) = render(&j);
+        assert!(
+            a.iter()
+                .zip(b.iter())
+                .all(|(a, b)| a.beauty == b.beauty && a.id == b.id)
+        )
+    }
+    #[test]
+    fn grazing_values_finite() {
+        let mat = Material {
+            base_color: V::new(0.8, 0.5, 0.2),
+            metallic: 1.,
+            roughness: 0.04,
+        };
+        let n = V::new(0., 1., 0.);
+        let w = V::new(1., 0.001, 0.).unit();
+        assert!(bsdf(&mat, n, w, V::new(-1., 0.001, 0.).unit()).finite());
+        assert_eq!(bsdf(&mat, n, w, -w), V::default())
+    }
+    #[test]
+    fn actual_frame_normal_is_unit() {
+        let mut j = fixture();
+        j.samples = 1;
+        let (p, _) = render(&j);
+        assert!(
+            p.iter()
+                .filter(|px| px.id > 0)
+                .all(|px| (px.normal.len() - 1.).abs() < 1e-6)
+        );
+    }
+    #[test]
+    fn invalid_id() {
+        let mut j = fixture();
+        j.objects[0].id = j.objects[1].id;
+        assert!(j.validate().is_err())
+    }
+
+    fn controlled() -> Job {
+        let mut j = fixture();
+        j.background = V::default();
+        j.environment = V::default();
+        j.objects.clear();
+        j.materials = vec![Material {
+            base_color: V::splat(0.7),
+            metallic: 0.,
+            roughness: 0.55,
+        }];
+        j.light = Light {
+            id: 9,
+            center: V::new(0., 2., 0.),
+            u: V::new(1., 0., 0.),
+            v: V::new(0., 0., 1.),
+            radiance: V::splat(1.),
+        };
+        j.objects.push(Object {
+            id: 1,
+            material: 0,
+            shape: Shape::Quad {
+                center: V::default(),
+                u: V::new(5., 0., 0.),
+                v: V::new(0., 0., 5.),
+            },
+        });
+        j.max_bounces = 1;
+        j
+    }
+    fn estimate(j: &Job, r: Ray, ns: u32) -> (V, Counters) {
+        let scene = Scene::new(j);
+        let mut stats = Counters::default();
+        let mut sum = [0f64; 3];
+        for i in 0..ns {
+            let l = shade(&scene, r, &mut Rng::new(125, i as u64), &mut stats);
+            for (accum, value) in sum.iter_mut().zip(l.0) {
+                *accum += value as f64;
+            }
+        }
+        (V(sum.map(|x| (x / ns as f64) as f32)), stats)
+    }
+    #[test]
+    fn direct_mis_matches_independent_area_quadrature() {
+        let j = controlled();
+        let n = V::new(0., 1., 0.);
+        let l = &j.light;
+        let ns = 256;
+        let mut ref_sum = 0f64;
+        for y in 0..ns {
+            for x in 0..ns {
+                let p = l.center
+                    + l.u * (2. * (x as f32 + 0.5) / ns as f32 - 1.)
+                    + l.v * (2. * (y as f32 + 0.5) / ns as f32 - 1.);
+                let d2 = p.dot(p);
+                let wi = p / d2.sqrt();
+                ref_sum += (bsdf(&j.materials[0], n, n, wi).0[0] * wi.0[1] * wi.0[1] / d2) as f64;
+            }
+        }
+        ref_sum *= 4. / (ns * ns) as f64;
+        let (sample, stats) = estimate(
+            &j,
+            Ray {
+                origin: V::new(0., 0.5, 0.),
+                dir: -n,
+            },
+            100_000,
+        );
+        println!(
+            "direct MISEstimate={} quadrature={} emitterHits={}",
+            sample.0[0], ref_sum, stats.emitter_hits
+        );
+        assert!((sample.0[0] as f64 - ref_sum).abs() / ref_sum < 0.012);
+        assert!(stats.emitter_hits > 0);
+    }
+    #[test]
+    fn opaque_emitter_front_and_back_and_aov() {
+        let mut j = controlled();
+        j.objects.clear();
+        j.width = 1;
+        j.height = 1;
+        j.samples = 1;
+        j.camera.position = V::new(0., 3., 0.);
+        j.camera.target = V::new(0., 2., 0.);
+        j.camera.up = V::new(0., 0., 1.);
+        let scene = Scene::new(&j);
+        let down = Ray {
+            origin: V::new(0., 3., 0.),
+            dir: V::new(0., -1., 0.),
+        };
+        let up = Ray {
+            origin: V::new(0., 1., 0.),
+            dir: V::new(0., 1., 0.),
+        };
+        let mut c = Counters::default();
+        assert_eq!(
+            shade(&scene, down, &mut Rng::new(1, 0), &mut c),
+            V::default()
+        );
+        assert_eq!(
+            shade(&scene, up, &mut Rng::new(1, 0), &mut c),
+            j.light.radiance
+        );
+        let (p, _) = render(&j);
+        assert_eq!(p[0].id, 9);
+        assert!((p[0].depth - 1.).abs() < 1e-6);
+        assert_eq!(p[0].albedo, V::default());
+    }
+    #[test]
+    fn blocked_direct_but_secondary_wall_transport() {
+        let mut j = controlled();
+        j.light.center = V::new(0., 3., 0.);
+        j.light.u = V::new(0.25, 0., 0.);
+        j.light.v = V::new(0., 0., 0.25);
+        j.objects.push(Object {
+            id: 2,
+            material: 0,
+            shape: Shape::Quad {
+                center: V::new(0., 1.2, 0.),
+                u: V::new(0.45, 0., 0.),
+                v: V::new(0., 0., 0.45),
+            },
+        });
+        j.objects.push(Object {
+            id: 3,
+            material: 0,
+            shape: Shape::Quad {
+                center: V::new(2., 1.5, 0.),
+                u: V::new(0., 1.4, 0.),
+                v: V::new(0., 0., 1.4),
+            },
+        });
+        let r = Ray {
+            origin: V::new(0., 0.5, 0.),
+            dir: V::new(0., -1., 0.),
+        };
+        let (a, ca) = estimate(&j, r, 20_000);
+        j.max_bounces = 2;
+        let (b, cb) = estimate(&j, r, 80_000);
+        println!(
+            "blocked direct={:?}; indirect={:?}; events={}",
+            a, b, cb.indirect_surface_events
+        );
+        assert_eq!(a, V::default());
+        assert_eq!(ca.blocked_shadow_rays, ca.shadow_rays);
+        assert!(b.0[0] > 0.00005 && b.0[0] < 0.1);
+        assert!(cb.indirect_surface_events > 1000);
+    }
+    #[test]
+    fn bvh_matches_brute_force_and_triangle_queries() {
+        let mut j = fixture();
+        j.objects.clear();
+        for i in 0..200 {
+            let x = (i % 20) as f32 - 10.;
+            let z = (i / 20) as f32 - 5.;
+            j.objects.push(Object {
+                id: 10 + i,
+                material: 0,
+                shape: Shape::Sphere {
+                    center: V::new(x, 0.25, z),
+                    radius: 0.25,
+                },
+            });
+        }
+        j.objects.push(Object {
+            id: 2,
+            material: 0,
+            shape: Shape::Triangle {
+                a: V::new(-15., 0., -15.),
+                b: V::new(15., 0., -15.),
+                c: V::new(15., 0., 15.),
+            },
+        });
+        j.objects.push(Object {
+            id: 3,
+            material: 0,
+            shape: Shape::Triangle {
+                a: V::new(-15., 0., -15.),
+                b: V::new(15., 0., 15.),
+                c: V::new(-15., 0., 15.),
+            },
+        });
+        let mut jb = j.clone();
+        jb.acceleration = Acceleration::BruteForce;
+        let a = Scene::new(&j);
+        let b = Scene::new(&jb);
+        let mut sa = Counters::default();
+        let mut sb = Counters::default();
+        let mut rng = Rng::new(32, 0);
+        for _ in 0..4096 {
+            let r = Ray {
+                origin: V::new(rng.uniform() * 28. - 14., 5., rng.uniform() * 28. - 14.),
+                dir: V::new(rng.uniform() - 0.5, -1., rng.uniform() - 0.5).unit(),
+            };
+            let ha = a.hit(r, 100., &mut sa);
+            let hb = b.hit(r, 100., &mut sb);
+            assert_eq!(
+                ha.map(|h| (h.id, h.dist, h.n)),
+                hb.map(|h| (h.id, h.dist, h.n))
+            );
+        }
+        println!(
+            "BVH primitive tests={} brute={} AABB tests={}",
+            sa.primitive_tests, sb.primitive_tests, sa.aabb_tests
+        );
+        assert!(sa.primitive_tests < sb.primitive_tests / 4);
+    }
+    #[test]
+    fn bvh_and_brute_render_exact_match() {
+        let mut j = fixture();
+        j.width = 32;
+        j.height = 20;
+        j.samples = 8;
+        let (a, _) = render(&j);
+        j.acceleration = Acceleration::BruteForce;
+        let (b, _) = render(&j);
+        assert!(a.iter().zip(b.iter()).all(|(a, b)| a.beauty == b.beauty
+            && a.albedo == b.albedo
+            && a.normal == b.normal
+            && a.depth == b.depth
+            && a.id == b.id));
+    }
+    #[test]
+    fn random_streams_not_shifted_across_pixels() {
+        let mut a = Rng::new(9, 0);
+        let mut b = Rng::new(9, 1);
+        let x = [a.uniform(), a.uniform(), a.uniform()];
+        let y = [b.uniform(), b.uniform()];
+        assert_ne!([x[1], x[2]], y);
+    }
+    #[test]
+    fn bsdf_sampling_matches_independent_hemisphere_integral() {
+        let n = V::new(0., 1., 0.);
+        let wo = V::new(0.4, 1., 0.1).unit();
+        let m = Material {
+            base_color: V::new(0.8, 0.45, 0.2),
+            metallic: 0.6,
+            roughness: 0.42,
+        };
+        let nr = 200_000;
+        let mut r = Rng::new(54, 0);
+        let mut sum_a = V::default();
+        let mut sum_b = V::default();
+        let mut nulls = 0;
+        for _ in 0..nr {
+            let z = r.uniform();
+            let phi = 2. * PI * r.uniform();
+            let q = (1. - z * z).sqrt();
+            let wi = V::new(q * phi.cos(), z, q * phi.sin());
+            sum_a = sum_a + bsdf(&m, n, wo, wi) * (z * 2. * PI / nr as f32);
+            if let Some((wi, pdf)) = sample_bsdf(&m, n, wo, &mut r, MicrofacetSampling::Vndf) {
+                sum_b = sum_b + bsdf(&m, n, wo, wi) * (n.dot(wi) / pdf / nr as f32)
+            } else {
+                nulls += 1
+            }
+        }
+        println!(
+            "independent hemisphere {:?}, bsdf {:?}, nulls {}",
+            sum_a, sum_b, nulls
+        );
+        assert!((sum_a - sum_b).len() < 0.012);
+        assert!(sum_b.0.iter().all(|x| *x > 0. && *x < 1.));
+    }
+
+    #[test]
+    fn stratified_groups_cover_exact_cells() {
+        for count in [1, 7, 17, 32, 100, 128, 256] {
+            let nx = grid_width(count);
+            let ny = count / nx;
+            for seed in [5, 71, 909] {
+                let mut camera = std::collections::HashSet::new();
+                let mut light = std::collections::HashSet::new();
+                let mut lobe = std::collections::HashSet::new();
+                let mut bsdf = std::collections::HashSet::new();
+                for i in 0..count {
+                    let mut r = Rng::stratified(seed, 314, i, count, nx);
+                    let s = [
+                        r.uniform(),
+                        r.uniform(),
+                        r.uniform(),
+                        r.uniform(),
+                        r.uniform(),
+                        r.uniform(),
+                        r.uniform(),
+                    ];
+                    assert!(s.iter().all(|v| *v >= 0. && *v < 1.));
+                    let cell = |x: f32, y: f32| ((x * nx as f32) as u32, (y * ny as f32) as u32);
+                    camera.insert(cell(s[0], s[1]));
+                    light.insert(cell(s[2], s[3]));
+                    lobe.insert((s[4] * count as f32) as u32);
+                    bsdf.insert(cell(s[5], s[6]));
+                }
+                assert_eq!(camera.len(), count as usize);
+                assert_eq!(light.len(), count as usize);
+                assert_eq!(lobe.len(), count as usize);
+                assert_eq!(bsdf.len(), count as usize);
+            }
+        }
+    }
+    #[test]
+    fn stratified_integrates_simple_polynomial_across_groups() {
+        let n = 128;
+        let mut totals = [0f64; 2];
+        let runs = 64;
+        for seed in 0..runs {
+            for sample in 0..n {
+                let mut r = Rng::stratified(seed, 17, sample, n, grid_width(n));
+                let x = r.uniform() as f64;
+                let y = r.uniform() as f64;
+                let z = r.uniform() as f64;
+                totals[0] += x * y;
+                totals[1] += x * y * z;
+            }
+        }
+        let denom = (n as f64) * (runs as f64);
+        println!(
+            "stratified moments xy={} xyz={}",
+            totals[0] / denom,
+            totals[1] / denom
+        );
+        assert!((totals[0] / denom - 0.25).abs() < 0.005);
+        assert!((totals[1] / denom - 0.125).abs() < 0.005);
+    }
+    #[test]
+    fn vndf_pdf_integral_plus_null_mass() {
+        let n = V::new(0., 1., 0.);
+        let ns = 120_000;
+        for (roughness, nv) in [(0.45, 0.3), (0.72, 0.1), (0.65, 1.)] {
+            let m = Material {
+                base_color: V::splat(0.7),
+                metallic: 1.,
+                roughness,
+            };
+            let wo = V::new((1.0f32 - nv * nv).max(0.0f32).sqrt(), nv, 0.);
+            for mode in [MicrofacetSampling::Ndf, MicrofacetSampling::Vndf] {
+                let mut mass = 0f64;
+                let nz = 512;
+                let nphi = 1024;
+                for zidx in 0..nz {
+                    let z = (zidx as f32 + 0.5) / nz as f32;
+                    let rad = (1. - z * z).sqrt();
+                    for k in 0..nphi {
+                        let phi = 2. * PI * (k as f32 + 0.5) / nphi as f32;
+                        let wi = V::new(rad * phi.cos(), z, rad * phi.sin());
+                        mass += bsdf_pdf(&m, n, wo, wi, mode) as f64;
+                    }
+                }
+                mass *= 2. * PI as f64 / (nz * nphi) as f64;
+                let mut rng = Rng::new(246, 0);
+                let valid = (0..ns)
+                    .filter(|_| sample_bsdf(&m, n, wo, &mut rng, mode).is_some())
+                    .count();
+                let p = valid as f64 / ns as f64;
+                println!(
+                    "PDF valid mass mode={:?} rough={} cos={} integration={} sampled={} null={}",
+                    mode,
+                    roughness,
+                    nv,
+                    mass,
+                    p,
+                    1. - p
+                );
+                assert!((mass - p).abs() < 0.007);
+                assert!(mass > 0. && mass <= 1.002);
+            }
+        }
+    }
+    #[test]
+    fn grazing_vndf_variance_against_ndf_and_quadrature() {
+        let n = V::new(0., 1., 0.);
+        let nv = 0.13f32;
+        let wo = V::new((1. - nv * nv).sqrt(), nv, 0.);
+        let m = Material {
+            base_color: V::splat(0.78),
+            metallic: 1.,
+            roughness: 0.55,
+        };
+        let mut reference = 0f64;
+        let nz = 512;
+        let nphi = 1024;
+        for i in 0..nz {
+            let z = (i as f32 + 0.5) / nz as f32;
+            let rr = (1. - z * z).sqrt();
+            for k in 0..nphi {
+                let ph = 2. * PI * (k as f32 + 0.5) / nphi as f32;
+                let w = V::new(rr * ph.cos(), z, rr * ph.sin());
+                reference += (bsdf(&m, n, wo, w).0[0] * z) as f64;
+            }
+        }
+        reference *= 2. * PI as f64 / (nz * nphi) as f64;
+        let mut variances = vec![];
+        let mut nulls = vec![];
+        for mode in [MicrofacetSampling::Ndf, MicrofacetSampling::Vndf] {
+            let mut sum = 0f64;
+            let mut sq = 0f64;
+            let ns = 160_000;
+            let mut rng = Rng::new(353, 0);
+            let mut null = 0;
+            for _ in 0..ns {
+                let v = if let Some((wi, pdf)) = sample_bsdf(&m, n, wo, &mut rng, mode) {
+                    (bsdf(&m, n, wo, wi).0[0] * n.dot(wi) / pdf) as f64
+                } else {
+                    null += 1;
+                    0.
+                };
+                sum += v;
+                sq += v * v;
+            }
+            let mean = sum / ns as f64;
+            let var = sq / ns as f64 - mean * mean;
+            println!(
+                "grazing {:?}: mean={} reference={} variance={} null={} / {}",
+                mode, mean, reference, var, null, ns
+            );
+            assert!((mean - reference).abs() < 0.012);
+            variances.push(var);
+            nulls.push(null);
+        }
+        assert!(variances[1] < variances[0] * 0.5);
+        assert!(nulls[1] < nulls[0]);
+    }
+    #[test]
+    fn mis_both_sampling_modes_match_quadrature() {
+        let mut j = controlled();
+        j.materials[0] = Material {
+            base_color: V::splat(0.7),
+            metallic: 0.7,
+            roughness: 0.45,
+        };
+        let n = V::new(0., 1., 0.);
+        let r = Ray {
+            origin: V::new(-0.75, 0.5, 0.),
+            dir: V::new(0.75, -0.5, 0.).unit(),
+        };
+        let wo = -r.dir;
+        let ns = 512;
+        let l = &j.light;
+        let mut ref_sum = 0f64;
+        for x in 0..ns {
+            for y in 0..ns {
+                let point = l.center
+                    + l.u * (2. * (x as f32 + 0.5) / ns as f32 - 1.)
+                    + l.v * (2. * (y as f32 + 0.5) / ns as f32 - 1.);
+                let d2 = point.dot(point);
+                let wi = point / d2.sqrt();
+                ref_sum += (bsdf(&j.materials[0], n, wo, wi).0[0] * wi.0[1] * wi.0[1] / d2) as f64;
+            }
+        }
+        ref_sum *= 4. / (ns * ns) as f64;
+        for mode in [MicrofacetSampling::Ndf, MicrofacetSampling::Vndf] {
+            j.microfacet_sampling = mode;
+            let (got, _) = estimate(&j, r, 160_000);
+            println!(
+                "grazing MIS {:?}: estimate={} quadrature={}",
+                mode, got.0[0], ref_sum
+            );
+            assert!((got.0[0] as f64 - ref_sum).abs() / (ref_sum.max(1e-6)) < 0.022);
+        }
+    }
+}

@@ -1,0 +1,164 @@
+{
+  "schema_version": 3,
+  "camera": {
+    "position": [
+      0,
+      2.15,
+      6
+    ],
+    "target": [
+      0,
+      0.72,
+      0
+    ],
+    "up": [
+      0,
+      1,
+      0
+    ],
+    "vertical_fov_deg": 42
+  },
+  "width": 48,
+  "height": 36,
+  "samples": 8,
+  "seed": 4221,
+  "threads": 2,
+  "materials": [
+    {
+      "base_color": [
+        0.55,
+        0.58,
+        0.6
+      ],
+      "metallic": 0,
+      "roughness": 0.87
+    },
+    {
+      "base_color": [
+        0.83,
+        0.19,
+        0.09
+      ],
+      "metallic": 0,
+      "roughness": 0.34
+    },
+    {
+      "base_color": [
+        0.83,
+        0.63,
+        0.32
+      ],
+      "metallic": 1,
+      "roughness": 0.23
+    },
+    {
+      "base_color": [
+        0.08,
+        0.32,
+        0.65
+      ],
+      "metallic": 0,
+      "roughness": 0.57
+    }
+  ],
+  "objects": [
+    {
+      "id": 1,
+      "material": 0,
+      "shape": {
+        "type": "quad",
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "u": [
+          5,
+          0,
+          0
+        ],
+        "v": [
+          0,
+          0,
+          5
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "material": 1,
+      "shape": {
+        "type": "sphere",
+        "center": [
+          -1.55,
+          0.75,
+          0
+        ],
+        "radius": 0.75
+      }
+    },
+    {
+      "id": 3,
+      "material": 2,
+      "shape": {
+        "type": "sphere",
+        "center": [
+          0,
+          0.91,
+          -0.18
+        ],
+        "radius": 0.91
+      }
+    },
+    {
+      "id": 4,
+      "material": 3,
+      "shape": {
+        "type": "sphere",
+        "center": [
+          1.68,
+          0.65,
+          0.15
+        ],
+        "radius": 0.65
+      }
+    }
+  ],
+  "light": {
+    "center": [
+      -2,
+      4.5,
+      1.7
+    ],
+    "u": [
+      1.4,
+      0,
+      0
+    ],
+    "v": [
+      0,
+      0,
+      1.15
+    ],
+    "radiance": [
+      22,
+      19,
+      15
+    ],
+    "id": 9
+  },
+  "background": [
+    0.004,
+    0.006,
+    0.009
+  ],
+  "max_bounces": 4,
+  "acceleration": "bvh",
+  "environment": [
+    0.004,
+    0.006,
+    0.009
+  ],
+  "sampling": "stratified",
+  "microfacet_sampling": "vndf"
+}

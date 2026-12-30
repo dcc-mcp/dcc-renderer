@@ -1,0 +1,270 @@
+{
+  "schema_version": 3,
+  "camera": {
+    "position": [
+      0,
+      1.8,
+      7.2
+    ],
+    "target": [
+      0,
+      1.55,
+      0
+    ],
+    "up": [
+      0,
+      1,
+      0
+    ],
+    "vertical_fov_deg": 38
+  },
+  "width": 480,
+  "height": 360,
+  "samples": 32,
+  "seed": 5627,
+  "threads": 3,
+  "materials": [
+    {
+      "base_color": [
+        0.72,
+        0.73,
+        0.72
+      ],
+      "metallic": 0,
+      "roughness": 0.8
+    },
+    {
+      "base_color": [
+        0.64,
+        0.11,
+        0.075
+      ],
+      "metallic": 0,
+      "roughness": 0.8
+    },
+    {
+      "base_color": [
+        0.06,
+        0.35,
+        0.28
+      ],
+      "metallic": 0,
+      "roughness": 0.75
+    },
+    {
+      "base_color": [
+        0.72,
+        0.48,
+        0.12
+      ],
+      "metallic": 1,
+      "roughness": 0.24
+    },
+    {
+      "base_color": [
+        0.64,
+        0.32,
+        0.1
+      ],
+      "metallic": 0,
+      "roughness": 0.37
+    },
+    {
+      "base_color": [
+        0.08,
+        0.19,
+        0.32
+      ],
+      "metallic": 0,
+      "roughness": 0.55
+    }
+  ],
+  "objects": [
+    {
+      "id": 1,
+      "material": 0,
+      "shape": {
+        "type": "quad",
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "u": [
+          2.5,
+          0,
+          0
+        ],
+        "v": [
+          0,
+          0,
+          2.5
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "material": 0,
+      "shape": {
+        "type": "quad",
+        "center": [
+          0,
+          4,
+          0
+        ],
+        "u": [
+          2.5,
+          0,
+          0
+        ],
+        "v": [
+          0,
+          0,
+          2.5
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "material": 0,
+      "shape": {
+        "type": "quad",
+        "center": [
+          0,
+          2,
+          -2.5
+        ],
+        "u": [
+          2.5,
+          0,
+          0
+        ],
+        "v": [
+          0,
+          2,
+          0
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "material": 1,
+      "shape": {
+        "type": "quad",
+        "center": [
+          -2.5,
+          2,
+          0
+        ],
+        "u": [
+          0,
+          2,
+          0
+        ],
+        "v": [
+          0,
+          0,
+          2.5
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "material": 2,
+      "shape": {
+        "type": "quad",
+        "center": [
+          2.5,
+          2,
+          0
+        ],
+        "u": [
+          0,
+          2,
+          0
+        ],
+        "v": [
+          0,
+          0,
+          2.5
+        ]
+      }
+    },
+    {
+      "id": 6,
+      "material": 4,
+      "shape": {
+        "type": "sphere",
+        "center": [
+          -1.1,
+          0.8,
+          0.1
+        ],
+        "radius": 0.8
+      }
+    },
+    {
+      "id": 7,
+      "material": 3,
+      "shape": {
+        "type": "sphere",
+        "center": [
+          0.6,
+          0.93,
+          -0.55
+        ],
+        "radius": 0.93
+      }
+    },
+    {
+      "id": 8,
+      "material": 5,
+      "shape": {
+        "type": "sphere",
+        "center": [
+          1.45,
+          0.47,
+          1.05
+        ],
+        "radius": 0.47
+      }
+    }
+  ],
+  "light": {
+    "id": 9,
+    "center": [
+      0,
+      3.97,
+      -0.25
+    ],
+    "u": [
+      0.8,
+      0,
+      0
+    ],
+    "v": [
+      0,
+      0,
+      0.65
+    ],
+    "radiance": [
+      12,
+      11.5,
+      10.7
+    ]
+  },
+  "background": [
+    0.006,
+    0.008,
+    0.012
+  ],
+  "max_bounces": 5,
+  "acceleration": "bvh",
+  "environment": [
+    0.003,
+    0.004,
+    0.006
+  ],
+  "sampling": "stratified",
+  "microfacet_sampling": "vndf"
+}

@@ -1,0 +1,21 @@
+[package]
+name = "dcc-renderer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Headless PBR rendering CLI and linear image pass writer"
+
+[[bin]]
+name = "dcc-renderer"
+path = "src/main.rs"
+
+[features]
+default = ["png-preview"]
+png-preview = ["dep:image"]
+
+[dependencies]
+dcc-renderer-core.workspace = true
+serde_json.workspace = true
+image = { workspace = true, optional = true }
+exr.workspace = true

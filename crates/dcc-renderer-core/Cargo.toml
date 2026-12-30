@@ -1,0 +1,13 @@
+[package]
+name = "dcc-renderer-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Host-neutral reference CPU PBR rendering kernel"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
