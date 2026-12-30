@@ -16,12 +16,16 @@ fn preview(x: f32) -> u8 {
     (255. * y + 0.5) as u8
 }
 fn write_passes(job: &Job, p: &[Pixel], out: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    use exr::prelude::write_rgb_file;
+    use exr::prelude::{write_rgb_file, write_rgba_file};
     let w = job.width;
     let h = job.height;
     type Pass = (&'static str, fn(&Pixel) -> V);
-    let passes: [Pass; 5] = [
+    let passes: [Pass; 9] = [
         ("beauty", |px: &Pixel| px.beauty),
+        ("alpha", |px| V([px.alpha; 3])),
+        ("coverage", |px| V([px.coverage; 3])),
+        ("rectangle_radiance", |px| px.rectangle_radiance),
+        ("environment_radiance", |px| px.environment_radiance),
         ("albedo", |px: &Pixel| px.albedo),
         ("normal_world", |px: &Pixel| px.normal),
         ("depth_camera_z", |px: &Pixel| V([px.depth; 3])),
@@ -33,6 +37,10 @@ fn write_passes(job: &Job, p: &[Pixel], out: &Path) -> Result<(), Box<dyn std::e
             (v.0[0], v.0[1], v.0[2])
         })?
     }
+    write_rgba_file(out.join("beauty_rgba.exr"), w, h, |x, y| {
+        let px = &p[y * w + x];
+        (px.beauty.0[0], px.beauty.0[1], px.beauty.0[2], px.alpha)
+    })?;
     #[cfg(feature = "png-preview")]
     {
         let mut png = vec![];
@@ -100,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let io = Instant::now();
     write_passes(&job, &p, out)?;
     let io_s = io.elapsed().as_secs_f64();
-    let receipt = serde_json::json!({"schema_version":3,"backend":"cpu_path_reference_nee_mis","sampling":job.sampling,"microfacet_sampling":job.microfacet_sampling,"strata":rendered.strata,"max_bounces":job.max_bounces,"acceleration":job.acceleration,"limitations":["Lambert+GGX isotropic metallic/roughness; selectable NDF or spherical-cap VNDF; unchanged approximate dielectric diffuse energy split","single opaque one-sided rectangle emitter sampled with NEE and power heuristic MIS; constant environment BSDF-only","fixed sample budget, stratified per-group; no adaptive/Owen/progressive claim; bounded scattering depth; no roulette; no spectral, transmission, subsurface, volumes or denoise","analytic spheres, quads, triangles; median split BVH; no GPU, texture, animation or temporal reuse","center-ray unfiltered auxiliary EXR RGB replicated scalar depth/ID, not Cryptomatte"],"resolution":[job.width,job.height],"samples":job.samples,"seed":job.seed,"threads":job.threads,"pass_semantics":{"beauty":"linear RGB float32 radiance","albedo":"linear base color, center ray; emitter zero","normal_world":"signed world-space normal oriented toward ray, miss=0","depth_camera_z":"positive forward-axis scene-unit distance, miss=0","object_id":"integer-valued float32 exact object/emitter ID; miss=0"},"render_seconds":render_s,"write_seconds":io_s,"total_seconds":start.elapsed().as_secs_f64(),"rays_per_second":(c.primary_rays+c.secondary_rays+c.shadow_rays)as f64/render_s,"counters":c,"visible_object_pixels":p.iter().filter(|x|x.id>0).count()});
+    let receipt = serde_json::json!({"schema_version":3,"backend":"cpu_path_reference_nee_mis","transparent_background":job.transparent_background,"alpha_association":"associated_scene_linear","sampling":job.sampling,"microfacet_sampling":job.microfacet_sampling,"strata":rendered.strata,"max_bounces":job.max_bounces,"acceleration":job.acceleration,"limitations":["Lambert+GGX isotropic metallic/roughness; selectable NDF or spherical-cap VNDF; unchanged approximate dielectric diffuse energy split","single opaque one-sided rectangle emitter sampled with NEE and power heuristic MIS; constant environment BSDF-only","fixed sample budget, stratified per-group; no adaptive/Owen/progressive claim; bounded scattering depth; no roulette; no spectral, transmission, subsurface, volumes or denoise","analytic spheres, quads, triangles; median split BVH; no GPU, texture, animation or temporal reuse","center-ray unfiltered auxiliary EXR RGB replicated scalar depth/ID, not Cryptomatte"],"resolution":[job.width,job.height],"samples":job.samples,"seed":job.seed,"threads":job.threads,"pass_semantics":{"beauty":"linear RGB float32 radiance, associated with film alpha; legacy opaque beauty unchanged","beauty_rgba":"linear associated RGBA float32; alpha is one for opaque film, sampled coverage for transparent film","alpha":"film alpha replicated RGB float32","coverage":"screen-space opaque primary-hit probability, including dark emitter backs, replicated RGB float32","rectangle_radiance":"weighted NEE and emitter-hit contributions from rectangle light, all included bounces","environment_radiance":"weighted secondary-ray environment misses only; direct visible camera background is background*(1-coverage) for opaque film","albedo":"linear base color, center ray; emitter zero","normal_world":"signed world-space normal oriented toward ray, miss=0","depth_camera_z":"positive forward-axis scene-unit distance, miss=0","object_id":"integer-valued float32 exact object/emitter ID; miss=0"},"render_seconds":render_s,"write_seconds":io_s,"total_seconds":start.elapsed().as_secs_f64(),"rays_per_second":(c.primary_rays+c.secondary_rays+c.shadow_rays)as f64/render_s,"counters":c,"visible_object_pixels":p.iter().filter(|x|x.id>0).count()});
     fs::write(
         out.join("receipt.json"),
         serde_json::to_vec_pretty(&receipt)?,
