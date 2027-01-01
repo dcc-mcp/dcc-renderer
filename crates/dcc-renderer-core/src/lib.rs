@@ -143,19 +143,43 @@ pub enum Pass {
     Coverage,
     RectangleRadiance,
     EnvironmentRadiance,
+    DirectDiffuse,
+    IndirectDiffuse,
+    DirectSpecular,
+    IndirectSpecular,
+    Emission,
     Albedo,
     NormalWorld,
     DepthCameraZ,
     ObjectId,
 }
 impl Pass {
-    pub const ALL: [Pass; 10] = [
+    /// Default 10 passes written when `Job::passes` is omitted (v3 backward compatibility).
+    pub const DEFAULT: [Pass; 10] = [
         Self::Beauty,
         Self::BeautyRgba,
         Self::Alpha,
         Self::Coverage,
         Self::RectangleRadiance,
         Self::EnvironmentRadiance,
+        Self::Albedo,
+        Self::NormalWorld,
+        Self::DepthCameraZ,
+        Self::ObjectId,
+    ];
+    /// All 15 native passes supported by the current renderer.
+    pub const ALL: [Pass; 15] = [
+        Self::Beauty,
+        Self::BeautyRgba,
+        Self::Alpha,
+        Self::Coverage,
+        Self::RectangleRadiance,
+        Self::EnvironmentRadiance,
+        Self::DirectDiffuse,
+        Self::IndirectDiffuse,
+        Self::DirectSpecular,
+        Self::IndirectSpecular,
+        Self::Emission,
         Self::Albedo,
         Self::NormalWorld,
         Self::DepthCameraZ,
@@ -169,6 +193,11 @@ impl Pass {
             Self::Coverage => "coverage",
             Self::RectangleRadiance => "rectangle_radiance",
             Self::EnvironmentRadiance => "environment_radiance",
+            Self::DirectDiffuse => "direct_diffuse",
+            Self::IndirectDiffuse => "indirect_diffuse",
+            Self::DirectSpecular => "direct_specular",
+            Self::IndirectSpecular => "indirect_specular",
+            Self::Emission => "emission",
             Self::Albedo => "albedo",
             Self::NormalWorld => "normal_world",
             Self::DepthCameraZ => "depth_camera_z",
@@ -183,13 +212,17 @@ impl Pass {
             "coverage" => Ok(Self::Coverage),
             "rectangle_radiance" => Ok(Self::RectangleRadiance),
             "environment_radiance" => Ok(Self::EnvironmentRadiance),
+            "direct_diffuse" => Ok(Self::DirectDiffuse),
+            "indirect_diffuse" => Ok(Self::IndirectDiffuse),
+            "direct_specular" => Ok(Self::DirectSpecular),
+            "indirect_specular" => Ok(Self::IndirectSpecular),
+            "emission" => Ok(Self::Emission),
             "albedo" => Ok(Self::Albedo),
             "normal_world" => Ok(Self::NormalWorld),
             "depth_camera_z" => Ok(Self::DepthCameraZ),
             "object_id" => Ok(Self::ObjectId),
-            "direct_diffuse" | "indirect_diffuse" | "direct_specular" | "indirect_specular"
-            | "emission" | "cryptomatte" | "motion_vectors" | "deep" | "transmission"
-            | "subsurface" | "volume" | "shadow_catcher" | "light_groups" => Err(format!(
+            "cryptomatte" | "motion_vectors" | "deep" | "transmission" | "subsurface"
+            | "volume" | "shadow_catcher" | "light_groups" => Err(format!(
                 "unsupported pass '{name}': not implemented by the current native renderer"
             )),
             _ => Err(format!("unknown pass '{name}'")),
@@ -222,14 +255,14 @@ pub struct Job {
     /// Suppress primary camera misses only; reflection/environment paths are unchanged.
     #[serde(default)]
     pub transparent_background: bool,
-    /// Optional subset of native passes to write; omitted writes all supported passes.
+    /// Optional subset of native passes to write; omitted writes the default 10 passes.
     #[serde(default)]
     pub passes: Option<Vec<String>>,
 }
 impl Job {
     fn resolve_passes(&self) -> Result<Vec<Pass>, String> {
         let Some(names) = &self.passes else {
-            return Ok(Pass::ALL.to_vec());
+            return Ok(Pass::DEFAULT.to_vec());
         };
         if names.is_empty() {
             return Err("passes must not be empty when specified".into());
@@ -353,6 +386,16 @@ pub struct Pixel {
     pub rectangle_radiance: V,
     /// Weighted secondary-ray environment escapes, excluding camera background.
     pub environment_radiance: V,
+    /// Weighted direct diffuse rectangle-light radiance (depth-0 NEE and depth-1 MIS emitter hit).
+    pub direct_diffuse: V,
+    /// Weighted indirect diffuse rectangle-light radiance (depth>=1 NEE and depth>=2 MIS emitter hit).
+    pub indirect_diffuse: V,
+    /// Weighted direct specular rectangle-light radiance (depth-0 NEE and depth-1 MIS emitter hit).
+    pub direct_specular: V,
+    /// Weighted indirect specular rectangle-light radiance (depth>=1 NEE and depth>=2 MIS emitter hit).
+    pub indirect_specular: V,
+    /// Primary-ray emission from oriented front faces of rectangle emitters (depth 0).
+    pub emission: V,
     pub albedo: V,
     pub normal: V,
     pub depth: f32,
@@ -780,11 +823,21 @@ impl Basis {
 fn mix(a: V, b: V, t: f32) -> V {
     a * (1. - t) + b * t
 }
-fn bsdf(m: &Material, n: V, wo: V, wi: V) -> V {
+#[derive(Clone, Copy, Default)]
+struct BsdfLobes {
+    diffuse: V,
+    specular: V,
+}
+impl BsdfLobes {
+    fn total(self) -> V {
+        self.diffuse + self.specular
+    }
+}
+fn bsdf_lobes(m: &Material, n: V, wo: V, wi: V) -> BsdfLobes {
     let nv = n.dot(wo).max(0.);
     let nl = n.dot(wi).max(0.);
     if nv < 1e-6 || nl < 1e-6 {
-        return V::default();
+        return BsdfLobes::default();
     }
     let h = (wi + wo).unit();
     let nh = n.dot(h).max(0.);
@@ -795,9 +848,13 @@ fn bsdf(m: &Material, n: V, wo: V, wi: V) -> V {
     let g1 = |nv: f32| 2. * nv / (nv + (a2 + (1. - a2) * nv * nv).sqrt());
     let f0 = mix(V::splat(0.04), m.base_color, m.metallic);
     let f = f0 + (V::splat(1.) - f0) * (1. - vh).powi(5);
-    let spec = f * (d * g1(nv) * g1(nl) / (4. * nv * nl));
+    let specular = f * (d * g1(nv) * g1(nl) / (4. * nv * nl));
     let diffuse = (V::splat(1.) - f) * m.base_color * ((1. - m.metallic) / PI);
-    diffuse + spec
+    BsdfLobes { diffuse, specular }
+}
+#[cfg(test)]
+fn bsdf(m: &Material, n: V, wo: V, wi: V) -> V {
+    bsdf_lobes(m, n, wo, wi).total()
 }
 // Specular choice supports the original NDF and the spherical-cap GGX VNDF; diffuse is cosine hemisphere.
 // Null events (sampled microfacet facing away or reflected below the macro surface) terminate without resampling.
@@ -1121,6 +1178,11 @@ struct PathSample {
     beauty: V,
     rectangle_radiance: V,
     environment_radiance: V,
+    direct_diffuse: V,
+    indirect_diffuse: V,
+    direct_specular: V,
+    indirect_specular: V,
+    emission: V,
     covered: bool,
 }
 fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> PathSample {
@@ -1128,6 +1190,9 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> Path
     let multi_light = scene.lights.len() > 1;
     let mut sample = PathSample::default();
     let mut throughput = V::splat(1.);
+    // First-bounce lobe partition: diffuse_throughput + specular_throughput == throughput for depth >= 1.
+    let mut diffuse_throughput = V::default();
+    let mut specular_throughput = V::default();
     let mut previous: Option<(V, f32)> = None;
     for depth in 0..=job.max_bounces {
         if depth == 0 {
@@ -1149,9 +1214,25 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> Path
                     let pdf_l = entry.pmf * light_pdf(entry.light, p, r.origin + r.dir * t);
                     power(pdf, pdf_l)
                 });
-                let contribution = throughput * entry.light.radiance * weight;
+                let emitted = entry.light.radiance * weight;
+                let contribution = throughput * emitted;
                 sample.beauty = sample.beauty + contribution;
                 sample.rectangle_radiance = sample.rectangle_radiance + contribution;
+                match depth {
+                    0 => sample.emission = sample.emission + contribution,
+                    1 => {
+                        sample.direct_diffuse =
+                            sample.direct_diffuse + diffuse_throughput * emitted;
+                        sample.direct_specular =
+                            sample.direct_specular + specular_throughput * emitted;
+                    }
+                    _ => {
+                        sample.indirect_diffuse =
+                            sample.indirect_diffuse + diffuse_throughput * emitted;
+                        sample.indirect_specular =
+                            sample.indirect_specular + specular_throughput * emitted;
+                    }
+                }
             }
             break;
         }
@@ -1203,19 +1284,40 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> Path
                 stats.blocked_shadow_rays += 1
             } else {
                 let pdf_b = bsdf_pdf(m, h.n, wo, wi, job.microfacet_sampling);
-                let contribution = throughput
-                    * bsdf(m, h.n, wo, wi)
-                    * l.radiance
-                    * (nl * power(pdf_l, pdf_b) / pdf_l);
+                let lobes = bsdf_lobes(m, h.n, wo, wi);
+                let total_bsdf = lobes.total();
+                let weight = nl * power(pdf_l, pdf_b) / pdf_l;
+                let contribution = throughput * total_bsdf * l.radiance * weight;
                 sample.beauty = sample.beauty + contribution;
                 sample.rectangle_radiance = sample.rectangle_radiance + contribution;
+                if depth == 0 {
+                    sample.direct_diffuse =
+                        sample.direct_diffuse + throughput * lobes.diffuse * l.radiance * weight;
+                    sample.direct_specular =
+                        sample.direct_specular + throughput * lobes.specular * l.radiance * weight;
+                } else {
+                    sample.indirect_diffuse = sample.indirect_diffuse
+                        + diffuse_throughput * total_bsdf * l.radiance * weight;
+                    sample.indirect_specular = sample.indirect_specular
+                        + specular_throughput * total_bsdf * l.radiance * weight;
+                }
             }
         }
         let Some((wi, pdf)) = sample_bsdf(m, h.n, wo, rng, job.microfacet_sampling) else {
             stats.null_bsdf_events += 1;
             break;
         };
-        throughput = throughput * bsdf(m, h.n, wo, wi) * (h.n.dot(wi).max(0.) / pdf);
+        let lobes = bsdf_lobes(m, h.n, wo, wi);
+        let scale = h.n.dot(wi).max(0.) / pdf;
+        if depth == 0 {
+            diffuse_throughput = throughput * lobes.diffuse * scale;
+            specular_throughput = throughput * lobes.specular * scale;
+        } else {
+            let factor = lobes.total() * scale;
+            diffuse_throughput = diffuse_throughput * factor;
+            specular_throughput = specular_throughput * factor;
+        }
+        throughput = throughput * lobes.total() * scale;
         previous = Some((p, pdf));
         r = Ray {
             origin: p + h.n * 1e-4,
@@ -1245,6 +1347,11 @@ fn render(job: &Job) -> (Vec<Pixel>, Counters) {
                     let mut sum = V::default();
                     let mut rectangle = V::default();
                     let mut environment = V::default();
+                    let mut direct_diffuse = V::default();
+                    let mut indirect_diffuse = V::default();
+                    let mut direct_specular = V::default();
+                    let mut indirect_specular = V::default();
+                    let mut emission = V::default();
                     let mut covered = 0u32;
                     for sample in 0..job.samples {
                         let mut rng = match job.sampling {
@@ -1266,11 +1373,22 @@ fn render(job: &Job) -> (Vec<Pixel>, Counters) {
                         sum = sum + value.beauty;
                         rectangle = rectangle + value.rectangle_radiance;
                         environment = environment + value.environment_radiance;
+                        direct_diffuse = direct_diffuse + value.direct_diffuse;
+                        indirect_diffuse = indirect_diffuse + value.indirect_diffuse;
+                        direct_specular = direct_specular + value.direct_specular;
+                        indirect_specular = indirect_specular + value.indirect_specular;
+                        emission = emission + value.emission;
                         covered += u32::from(value.covered);
                     }
-                    px.beauty = sum / job.samples as f32;
-                    px.rectangle_radiance = rectangle / job.samples as f32;
-                    px.environment_radiance = environment / job.samples as f32;
+                    let inv_samples = 1. / job.samples as f32;
+                    px.beauty = sum * inv_samples;
+                    px.rectangle_radiance = rectangle * inv_samples;
+                    px.environment_radiance = environment * inv_samples;
+                    px.direct_diffuse = direct_diffuse * inv_samples;
+                    px.indirect_diffuse = indirect_diffuse * inv_samples;
+                    px.direct_specular = direct_specular * inv_samples;
+                    px.indirect_specular = indirect_specular * inv_samples;
+                    px.emission = emission * inv_samples;
                     px.coverage = covered as f32 / job.samples as f32;
                     px.alpha = if job.transparent_background {
                         px.coverage
@@ -2284,7 +2402,26 @@ mod tests {
     fn pass_selection_validation_and_rejection() {
         let mut j = fixture();
         j.passes = None;
-        assert_eq!(j.prepare().unwrap().passes(), &Pass::ALL);
+        assert_eq!(j.prepare().unwrap().passes(), &Pass::DEFAULT);
+        assert_eq!(Pass::DEFAULT.len(), 10);
+        assert_eq!(Pass::ALL.len(), 15);
+        j.passes = Some(vec![
+            "direct_diffuse".into(),
+            "indirect_diffuse".into(),
+            "direct_specular".into(),
+            "indirect_specular".into(),
+            "emission".into(),
+        ]);
+        assert_eq!(
+            j.prepare().unwrap().passes(),
+            &[
+                Pass::DirectDiffuse,
+                Pass::IndirectDiffuse,
+                Pass::DirectSpecular,
+                Pass::IndirectSpecular,
+                Pass::Emission,
+            ]
+        );
         j.passes = Some(vec!["beauty_rgba".into(), "coverage".into()]);
         assert_eq!(
             j.prepare().unwrap().passes(),
@@ -2295,11 +2432,6 @@ mod tests {
         j.passes = Some(vec!["beauty".into(), "beauty".into()]);
         assert!(j.prepare().is_err());
         for unsupported in [
-            "direct_diffuse",
-            "indirect_diffuse",
-            "direct_specular",
-            "indirect_specular",
-            "emission",
             "cryptomatte",
             "motion_vectors",
             "deep",
@@ -2318,5 +2450,243 @@ mod tests {
         let err = j.prepare().err().unwrap();
         assert!(err.contains("not_a_pass"), "{err}");
         assert!(err.contains("unknown"), "{err}");
+    }
+
+    #[test]
+    fn lobe_aovs_reconstruct_beauty_and_partition_rectangle_radiance() {
+        let max_err = |a: V, b: V| {
+            (a.0[0] - b.0[0])
+                .abs()
+                .max((a.0[1] - b.0[1]).abs())
+                .max((a.0[2] - b.0[2]).abs())
+        };
+        let mut base = fixture();
+        base.width = 24;
+        base.height = 16;
+        base.samples = 16;
+        base.environment = V::new(0.18, 0.24, 0.32);
+        base.background = V::new(0.08, 0.14, 0.22);
+        base.max_bounces = 3;
+        // Include a visible front-facing emitter, a multi-light setup, and both opaque/transparent film.
+        for (name, multi, transparent, sel) in [
+            ("single_opaque", false, false, LightSelection::Uniform),
+            ("single_transparent", false, true, LightSelection::Uniform),
+            ("multi_power_opaque", true, false, LightSelection::Power),
+            (
+                "multi_uniform_transparent",
+                true,
+                true,
+                LightSelection::Uniform,
+            ),
+        ] {
+            let mut j = base.clone();
+            j.transparent_background = transparent;
+            j.light_selection = sel;
+            if multi {
+                j.sampling = Sampling::Halton;
+                j.extra_lights = vec![
+                    Light {
+                        id: 20,
+                        center: V::new(2.0, 3.6, 0.6),
+                        u: V::new(0.6, 0., 0.),
+                        v: V::new(0., 0., 0.6),
+                        radiance: V::new(6.0, 4.0, 2.0),
+                    },
+                    // Visible directly in front of the camera facing back toward it.
+                    Light {
+                        id: 21,
+                        center: V::new(-0.9, 1.3, -1.2),
+                        u: V::new(0.4, 0., 0.),
+                        v: V::new(0., 0.4, 0.),
+                        radiance: V::new(2.5, 1.5, 3.0),
+                    },
+                ];
+            } else {
+                j.extra_lights = vec![Light {
+                    id: 21,
+                    center: V::new(-0.9, 1.3, -1.2),
+                    u: V::new(0.4, 0., 0.),
+                    v: V::new(0., 0.4, 0.),
+                    radiance: V::new(2.5, 1.5, 3.0),
+                }];
+            }
+            j.validate().unwrap();
+            let (pixels, _) = render(&j);
+            let mut max_beauty_residual = 0f32;
+            let mut max_rect_residual = 0f32;
+            for p in &pixels {
+                let lobe_sum = p.direct_diffuse
+                    + p.indirect_diffuse
+                    + p.direct_specular
+                    + p.indirect_specular
+                    + p.emission;
+                let bg = if transparent {
+                    V::default()
+                } else {
+                    j.background * (1. - p.coverage)
+                };
+                let reconstructed = lobe_sum + p.environment_radiance + bg;
+                max_rect_residual = max_rect_residual.max(max_err(lobe_sum, p.rectangle_radiance));
+                max_beauty_residual = max_beauty_residual.max(max_err(reconstructed, p.beauty));
+                assert!(lobe_sum.finite());
+                assert!(p.direct_diffuse.0.iter().all(|&v| v >= 0.));
+                assert!(p.indirect_diffuse.0.iter().all(|&v| v >= 0.));
+                assert!(p.direct_specular.0.iter().all(|&v| v >= 0.));
+                assert!(p.indirect_specular.0.iter().all(|&v| v >= 0.));
+                assert!(p.emission.0.iter().all(|&v| v >= 0.));
+            }
+            assert!(
+                max_rect_residual < 1e-4,
+                "{name}: max rectangle_radiance residual {max_rect_residual}"
+            );
+            assert!(
+                max_beauty_residual < 1e-4,
+                "{name}: max beauty residual {max_beauty_residual}"
+            );
+            assert!(
+                pixels.iter().any(|p| p.direct_diffuse.len() > 0.),
+                "{name}: expected non-zero direct_diffuse"
+            );
+            assert!(
+                pixels.iter().any(|p| p.direct_specular.len() > 0.),
+                "{name}: expected non-zero direct_specular"
+            );
+            assert!(
+                pixels.iter().any(|p| p.indirect_diffuse.len() > 0.),
+                "{name}: expected non-zero indirect_diffuse"
+            );
+            assert!(
+                pixels.iter().any(|p| p.indirect_specular.len() > 0.),
+                "{name}: expected non-zero indirect_specular"
+            );
+            assert!(
+                pixels.iter().any(|p| p.emission.len() > 0.),
+                "{name}: expected non-zero emission"
+            );
+            assert!(
+                pixels.iter().any(|p| p.environment_radiance.len() > 0.),
+                "{name}: expected non-zero environment_radiance"
+            );
+        }
+    }
+
+    #[test]
+    fn lobe_aovs_respect_zero_diffuse_direct_only_and_black_albedo() {
+        let mut j = controlled();
+        j.width = 8;
+        j.height = 8;
+        j.samples = 8;
+        j.max_bounces = 1;
+        j.materials = vec![Material {
+            base_color: V::new(0.8, 0.5, 0.3),
+            metallic: 1.,
+            roughness: 0.35,
+        }];
+        let (metal_px, _) = render(&j);
+        for p in &metal_px {
+            assert_eq!(p.direct_diffuse, V::default());
+            assert_eq!(p.indirect_diffuse, V::default());
+            assert_eq!(p.indirect_specular, V::default());
+        }
+        // Pure black albedo must remain finite with exact zero diffuse and no albedo division.
+        j.materials = vec![Material {
+            base_color: V::default(),
+            metallic: 0.,
+            roughness: 0.5,
+        }];
+        j.max_bounces = 2;
+        let (black_px, _) = render(&j);
+        for p in &black_px {
+            assert!(p.beauty.finite());
+            assert_eq!(p.direct_diffuse, V::default());
+            assert_eq!(p.indirect_diffuse, V::default());
+            let lobe_sum = p.direct_diffuse
+                + p.indirect_diffuse
+                + p.direct_specular
+                + p.indirect_specular
+                + p.emission;
+            assert!((lobe_sum + p.environment_radiance - p.beauty).len() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn high_radiance_and_full_coverage_preserve_numerical_accuracy() {
+        // High finite radiance must attenuate through throughput/BSDF before multiplying by light weight.
+        let mut high = controlled();
+        high.width = 4;
+        high.height = 4;
+        high.samples = 1;
+        high.max_bounces = 1;
+        high.camera.position = V::new(0., 0.5, 0.);
+        high.camera.target = V::new(0., 0., 0.);
+        high.camera.up = V::new(0., 0., -1.);
+        high.materials = vec![Material {
+            base_color: V::splat(0.1),
+            metallic: 0.,
+            roughness: 1.,
+        }];
+        high.environment = V::default();
+        high.background = V::default();
+        high.objects = vec![Object {
+            id: 1,
+            material: 0,
+            shape: Shape::Quad {
+                center: V::new(0., 0., 0.),
+                u: V::new(5., 0., 0.),
+                v: V::new(0., 0., 5.),
+            },
+        }];
+        high.light = Light {
+            id: 2,
+            center: V::new(0., 2., 0.),
+            u: V::new(2., 0., 0.),
+            v: V::new(0., 0., 2.),
+            radiance: V::splat(3e38),
+        };
+        high.extra_lights = vec![];
+        high.sampling = Sampling::Random;
+        high.microfacet_sampling = MicrofacetSampling::Vndf;
+        high.seed = 125;
+        let scene = Scene::new(&high);
+        let ray = Ray {
+            origin: V::new(0., 0.5, 0.),
+            dir: V::new(0., -1., 0.),
+        };
+        let mut rng = Rng::new(125, 0);
+        let sample = shade(&scene, ray, &mut rng, &mut Counters::default());
+        assert!(
+            sample.beauty.finite(),
+            "beauty overflowed: {:?}",
+            sample.beauty
+        );
+        assert!(
+            sample.direct_diffuse.finite(),
+            "direct_diffuse overflowed: {:?}",
+            sample.direct_diffuse
+        );
+        assert!(sample.beauty.len() > 0.);
+
+        // Scalar division preserves exact full coverage for sample counts like 41.
+        let mut cov = controlled();
+        cov.width = 1;
+        cov.height = 1;
+        cov.samples = 41;
+        cov.max_bounces = 0;
+        cov.transparent_background = true;
+        cov.camera.position = V::new(0., 0.5, 0.);
+        cov.camera.target = V::new(0., 0., 0.);
+        cov.camera.up = V::new(0., 0., -1.);
+        cov.objects = vec![Object {
+            id: 1,
+            material: 0,
+            shape: Shape::Quad {
+                center: V::new(0., 0., 0.),
+                u: V::new(5., 0., 0.),
+                v: V::new(0., 0., 5.),
+            },
+        }];
+        let (px, _) = render(&cov);
+        assert_eq!(px[0].coverage, 1.0);
+        assert_eq!(px[0].alpha, 1.0);
     }
 }

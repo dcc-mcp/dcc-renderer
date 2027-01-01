@@ -221,8 +221,72 @@ fn cli_roundtrip() {
         selective_receipt["passes"],
         serde_json::json!(["beauty_rgba", "coverage"])
     );
+    // Explicit additive lobe AOVs write real EXR buffers that reconstruct beauty.
+    let mut lobe_job = transparent_job.clone();
+    lobe_job.passes = Some(vec![
+        "beauty".into(),
+        "direct_diffuse".into(),
+        "indirect_diffuse".into(),
+        "direct_specular".into(),
+        "indirect_specular".into(),
+        "emission".into(),
+        "environment_radiance".into(),
+    ]);
+    let lobe_path = root.join("lobe_job.json");
+    fs::write(&lobe_path, serde_json::to_vec(&lobe_job).unwrap()).unwrap();
+    let lobe_out = root.join("lobe_render");
+    let lobe_status = Command::new(exe)
+        .arg(&lobe_path)
+        .arg(&lobe_out)
+        .output()
+        .unwrap();
+    assert!(
+        lobe_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lobe_status.stderr)
+    );
+    let lobe_expected = lobe_job.prepare().unwrap().render();
+    let read_rgb = |name: &str| {
+        read_first_rgba_layer_from_file(
+            lobe_out.join(format!("{name}.exr")),
+            |size, _| vec![vec![[0f32; 3]; size.width()]; size.height()],
+            |pixels, pos, (r, g, b, _): (f32, f32, f32, f32)| pixels[pos.y()][pos.x()] = [r, g, b],
+        )
+        .unwrap()
+        .layer_data
+        .channel_data
+        .pixels
+    };
+    let lobe_passes: [Pass; 7] = [
+        ("beauty", |p| p.beauty.0),
+        ("direct_diffuse", |p| p.direct_diffuse.0),
+        ("indirect_diffuse", |p| p.indirect_diffuse.0),
+        ("direct_specular", |p| p.direct_specular.0),
+        ("indirect_specular", |p| p.indirect_specular.0),
+        ("emission", |p| p.emission.0),
+        ("environment_radiance", |p| p.environment_radiance.0),
+    ];
+    let mut buffers = Vec::with_capacity(lobe_passes.len());
+    for (name, select) in lobe_passes {
+        let rows = read_rgb(name);
+        for (actual, expected) in rows.iter().flatten().zip(&lobe_expected.pixels) {
+            assert_eq!(*actual, select(expected), "{name}");
+        }
+        buffers.push(rows.into_iter().flatten().collect::<Vec<_>>());
+    }
+    let mut max_residual = 0f32;
+    for (i, beauty_px) in buffers[0].iter().enumerate() {
+        for (c, &expected) in beauty_px.iter().enumerate() {
+            let sum: f32 = buffers[1..].iter().map(|buf| buf[i][c]).sum();
+            max_residual = max_residual.max((sum - expected).abs());
+        }
+    }
+    assert!(max_residual < 1e-4, "max lobe residual {max_residual}");
+    let lobe_receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(lobe_out.join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(lobe_receipt["passes"].as_array().unwrap().len(), 7);
     // Unsupported passes are rejected before creating the output directory.
-    for unsupported in ["cryptomatte", "direct_diffuse"] {
+    for unsupported in ["cryptomatte", "motion_vectors"] {
         let mut unsupported_job = job.clone();
         unsupported_job.passes = Some(vec![unsupported.into()]);
         let unsupported_path = root.join(format!("unsupported_{unsupported}.json"));
