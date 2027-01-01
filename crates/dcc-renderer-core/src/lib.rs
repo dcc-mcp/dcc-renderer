@@ -1286,20 +1286,20 @@ fn shade(scene: &Scene, mut r: Ray, rng: &mut Rng, stats: &mut Counters) -> Path
                 let pdf_b = bsdf_pdf(m, h.n, wo, wi, job.microfacet_sampling);
                 let lobes = bsdf_lobes(m, h.n, wo, wi);
                 let total_bsdf = lobes.total();
-                let common = l.radiance * (nl * power(pdf_l, pdf_b) / pdf_l);
-                let contribution = throughput * total_bsdf * common;
+                let weight = nl * power(pdf_l, pdf_b) / pdf_l;
+                let contribution = throughput * total_bsdf * l.radiance * weight;
                 sample.beauty = sample.beauty + contribution;
                 sample.rectangle_radiance = sample.rectangle_radiance + contribution;
                 if depth == 0 {
                     sample.direct_diffuse =
-                        sample.direct_diffuse + throughput * lobes.diffuse * common;
+                        sample.direct_diffuse + throughput * lobes.diffuse * l.radiance * weight;
                     sample.direct_specular =
-                        sample.direct_specular + throughput * lobes.specular * common;
+                        sample.direct_specular + throughput * lobes.specular * l.radiance * weight;
                 } else {
-                    let factor = total_bsdf * common;
-                    sample.indirect_diffuse = sample.indirect_diffuse + diffuse_throughput * factor;
-                    sample.indirect_specular =
-                        sample.indirect_specular + specular_throughput * factor;
+                    sample.indirect_diffuse = sample.indirect_diffuse
+                        + diffuse_throughput * total_bsdf * l.radiance * weight;
+                    sample.indirect_specular = sample.indirect_specular
+                        + specular_throughput * total_bsdf * l.radiance * weight;
                 }
             }
         }
@@ -1389,7 +1389,7 @@ fn render(job: &Job) -> (Vec<Pixel>, Counters) {
                     px.direct_specular = direct_specular * inv_samples;
                     px.indirect_specular = indirect_specular * inv_samples;
                     px.emission = emission * inv_samples;
-                    px.coverage = covered as f32 * inv_samples;
+                    px.coverage = covered as f32 / job.samples as f32;
                     px.alpha = if job.transparent_background {
                         px.coverage
                     } else {
@@ -2607,5 +2607,86 @@ mod tests {
                 + p.emission;
             assert!((lobe_sum + p.environment_radiance - p.beauty).len() < 1e-5);
         }
+    }
+
+    #[test]
+    fn high_radiance_and_full_coverage_preserve_numerical_accuracy() {
+        // High finite radiance must attenuate through throughput/BSDF before multiplying by light weight.
+        let mut high = controlled();
+        high.width = 4;
+        high.height = 4;
+        high.samples = 1;
+        high.max_bounces = 1;
+        high.camera.position = V::new(0., 0.5, 0.);
+        high.camera.target = V::new(0., 0., 0.);
+        high.camera.up = V::new(0., 0., -1.);
+        high.materials = vec![Material {
+            base_color: V::splat(0.1),
+            metallic: 0.,
+            roughness: 1.,
+        }];
+        high.environment = V::default();
+        high.background = V::default();
+        high.objects = vec![Object {
+            id: 1,
+            material: 0,
+            shape: Shape::Quad {
+                center: V::new(0., 0., 0.),
+                u: V::new(5., 0., 0.),
+                v: V::new(0., 0., 5.),
+            },
+        }];
+        high.light = Light {
+            id: 2,
+            center: V::new(0., 2., 0.),
+            u: V::new(2., 0., 0.),
+            v: V::new(0., 0., 2.),
+            radiance: V::splat(3e38),
+        };
+        high.extra_lights = vec![];
+        high.sampling = Sampling::Random;
+        high.microfacet_sampling = MicrofacetSampling::Vndf;
+        high.seed = 125;
+        let scene = Scene::new(&high);
+        let ray = Ray {
+            origin: V::new(0., 0.5, 0.),
+            dir: V::new(0., -1., 0.),
+        };
+        let mut rng = Rng::new(125, 0);
+        let sample = shade(&scene, ray, &mut rng, &mut Counters::default());
+        assert!(
+            sample.beauty.finite(),
+            "beauty overflowed: {:?}",
+            sample.beauty
+        );
+        assert!(
+            sample.direct_diffuse.finite(),
+            "direct_diffuse overflowed: {:?}",
+            sample.direct_diffuse
+        );
+        assert!(sample.beauty.len() > 0.);
+
+        // Scalar division preserves exact full coverage for sample counts like 41.
+        let mut cov = controlled();
+        cov.width = 1;
+        cov.height = 1;
+        cov.samples = 41;
+        cov.max_bounces = 0;
+        cov.transparent_background = true;
+        cov.camera.position = V::new(0., 0.5, 0.);
+        cov.camera.target = V::new(0., 0., 0.);
+        cov.camera.up = V::new(0., 0., -1.);
+        cov.objects = vec![Object {
+            id: 1,
+            material: 0,
+            shape: Shape::Quad {
+                center: V::new(0., 0., 0.),
+                u: V::new(5., 0., 0.),
+                v: V::new(0., 0., 5.),
+            },
+        }];
+        let (px, _) = render(&cov);
+        assert_eq!(px[0].coverage, 1.0);
+        assert_eq!(px[0].alpha, 1.0);
     }
 }
